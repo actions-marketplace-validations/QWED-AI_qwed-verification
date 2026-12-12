@@ -6,6 +6,17 @@
 # are data, never run; tests/test_evals.py fails the build if one is ever
 # accepted.
 #
+# evals/cases/fake_credentials.json (#580) holds only three guard cases,
+# inputs the guards must refuse: a config with a fake project key, a
+# database URL with a fake password, and the URL with userinfo from
+# GHSA-3qh3-x222-q2jj. They are made up for the eval and never used to
+# connect anywhere. Only the three rules that file sets off are suppressed,
+# and only for that file; every other guard case is in guards.json, which
+# keeps all of them. A suppression cannot name a value, so
+# tests/security/test_eval_fake_credentials.py pins that file by its digest
+# (absent, or exactly those three cases) and fails if these three rules are
+# suppressed for any other path.
+#
 # Dockerfile: the API server image runs uvicorn with --host 0.0.0.0 (#467).
 # Inside a container the server must listen on all of the container's own
 # interfaces, or a published port reaches nothing; what is exposed outside
@@ -13,10 +24,27 @@
 # by this bind. Scoped to the root Dockerfile only. A suppression cannot
 # name a line, so tests/test_issue_467_docker_images.py (#474) fails if the
 # Dockerfile binds all interfaces anywhere but the one ENV UVICORN_HOST line.
+#
+# Each suppression is an exception with an owner and an end date (#698):
+# expires is the last day it applies, after which the scanner drops it with
+# a notice; approved_by is who accepted it; ticket is the open issue that
+# tracks the review due before that date (#700).
 suppressions:
-  - pattern=eval-call reason=used-in-tests path=evals/cases/*.json
-  - pattern=exec-call reason=used-in-tests path=evals/cases/*.json
-  - pattern=pickle-load reason=used-in-tests path=evals/cases/*.json
-  - pattern=os-system reason=used-in-tests path=evals/cases/*.json
-  - pattern=subprocess-call reason=used-in-tests path=evals/cases/*.json
-  - pattern=bind-all-interfaces reason=false-positive path=Dockerfile
+  - pattern=eval-call reason=used-in-tests path=evals/cases/*.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=exec-call reason=used-in-tests path=evals/cases/*.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=pickle-load reason=used-in-tests path=evals/cases/*.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=os-system reason=used-in-tests path=evals/cases/*.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=subprocess-call reason=used-in-tests path=evals/cases/*.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=config-db-creds reason=used-in-tests path=evals/cases/fake_credentials.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=hardcoded-secret-dict reason=used-in-tests path=evals/cases/fake_credentials.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=url-embedded-credential reason=used-in-tests path=evals/cases/fake_credentials.json expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+  - pattern=bind-all-interfaces reason=false-positive path=Dockerfile expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-verification/issues/700
+
+# Eval case files (#702): for each case file a pull request touches, QWED
+# Security compares the merge base's cases with the head's, by id, and notes
+# in its report a case that is removed or whose known answer (holds, check
+# or input) changes. The note is advisory and never changes the verdict; it
+# is there so the reviewer sees it. claim and source describe a case and are
+# not compared.
+case_files:
+  - path=evals/cases/*.json id=id answers=holds,check,input

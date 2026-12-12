@@ -9,12 +9,14 @@
 #   `dependencies` + ecosystem labels and `chore(deps):` prefix seen on the
 #   merged security-update PRs, so nothing is set explicitly here.
 # - one group per ecosystem: at most ~6 small PRs a month, not per-dep noise.
-#   The only exceptions are in sdk-ts, where three deps are grouped alone: two
+#   The exceptions are deps grouped alone. In sdk-ts there are three: two
 #   (typescript, vitest) have majors that current CI cannot install or build, and
-#   one (@types/node) is deliberately held to the runtime the SDK targets. Without
-#   the split, one bad member denies the whole npm group a chance to land (this is
-#   what made #400 recur monthly). Confirmed by the first run after the split:
-#   #406 and #407 arrived as lone PRs instead of bundling with adoptable updates.
+#   one (@types/node) is deliberately held to the runtime the SDK targets. In pip
+#   there are two: z3-solver, whose next minor changes logic verdicts, and mpmath,
+#   whose next minor SymPy does not accept (#687). Without the split, one bad
+#   member denies the whole group a chance to land (this is what made #400 recur
+#   monthly). Confirmed by the first run after the split: #406 and #407 arrived
+#   as lone PRs instead of bundling with adoptable updates.
 # - monthly cadence runs on the 1st (Dependabot ignores `day` for monthly
 #   schedules): CVE-driven bumps still arrive immediately via security
 #   updates; these entries only cover non-vulnerable routine updates.
@@ -37,6 +39,40 @@ updates:
       pip-deps:
         patterns:
           - "*"
+        exclude-patterns:
+          - "z3-solver"
+          - "mpmath"
+          - "sympy"
+          - "sqlglot"
+      # z3-solver is grouped alone because it decides logic verdicts, and its
+      # 5.4 changed them where the suite did not look: a power of Int terms
+      # got an Int sort (with Int x = 2, x ** -1 == 0 became satisfiable).
+      # z3_exact.power now sets that sort itself, but 5.4 also redefines Real
+      # exponentiation for some bases, so each solver update is reviewed on
+      # its own and the rest of the group still merges. No `ignore` rule, for
+      # the reason given under types-node below.
+      z3-solver:
+        patterns:
+          - "z3-solver"
+      # mpmath is grouped alone because SymPy 1.14 requires mpmath<1.4, and
+      # Dependabot moves the pins in requirements-server.txt without resolving
+      # them, so mpmath 1.4 broke the server image build (#687). The lone
+      # offer fails that build on its own until SymPy accepts it.
+      mpmath:
+        patterns:
+          - "mpmath"
+      # SymPy and SQLGlot are grouped alone because they decide verdicts:
+      # pyproject.toml caps each below its next major, and CI tests the
+      # release requirements-server.txt pins, so a new release reaches CI and
+      # the image only through its own pull request, which runs the suite,
+      # the evals and the catalogue test that fails on a function kind it has
+      # not sorted (#583).
+      sympy:
+        patterns:
+          - "sympy"
+      sqlglot:
+        patterns:
+          - "sqlglot"
 
   - package-ecosystem: "npm"
     directory: "/sdk-ts"
@@ -63,26 +99,25 @@ updates:
       typescript:
         patterns:
           - "typescript"
-      # vitest 5 is adopted alongside the Node 24 bundle: CI runs Node 24,
-      # @types/node is ^24 (satisfies vitest 5's peerOptional
+      # vitest 5 runs on the SDK's Node 26 toolchain: CI runs Node 26,
+      # @types/node is ^26 (satisfies vitest 5's peerOptional
       # "^22.0.0 || >=24.0.0"), and vitest 5's engines
       # "^22.12.0 || ^24.0.0 || >=26.0.0" cover the CI runtime. Kept as its
-      # own group so a future vitest major that drops Node 24 fails alone
-      # instead of blocking the adoptable npm-deps group. Note: sdk-ts has
-      # no *.test.ts files yet, so CI gates vitest via install + typecheck /
-      # build / lint, not via a `vitest run` step.
+      # own group so a future vitest major that drops Node 26 fails alone
+      # instead of blocking the adoptable npm-deps group. CI runs the SDK's
+      # contract tests with `vitest run`.
       vitest:
         patterns:
           - "vitest"
       # @types/node tracks the runtime the SDK is built and tested against:
-      # CI runs Node 24 and package.json pins @types/node ^24. Taking 26.x
-      # would typecheck against APIs that exist on none of the supported
-      # runtimes, so the lone 26.x offer still arrives and a human declines
-      # it until CI + @types/node move to 26 together. A group is not a
-      # version guard. There is deliberately no `ignore` condition: GitHub
-      # applies ignore rules to security updates too, and suppressing a
-      # whole range would also silence a future CVE fix that only exists
-      # above it.
+      # CI runs Node 26 and package.json pins @types/node ^26 (both moved from
+      # 24 together in #685). Taking a later major would typecheck against
+      # APIs that exist on none of the supported runtimes, so its lone offer
+      # still arrives and a human declines it until CI + @types/node move to
+      # it together. A group is not a version guard. There is deliberately no
+      # `ignore` condition: GitHub applies ignore rules to security updates
+      # too, and suppressing a whole range would also silence a future CVE
+      # fix that only exists above it.
       types-node:
         patterns:
           - "@types/node"
@@ -111,8 +146,12 @@ updates:
         patterns:
           - "*"
 
+  # Both Dockerfiles use the same base image, so Dependabot reads both
+  # directories (#184).
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/docker/crosshair-sandbox"
     schedule:
       interval: "monthly"
       time: "06:00"

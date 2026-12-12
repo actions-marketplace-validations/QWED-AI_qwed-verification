@@ -13,13 +13,36 @@ import hashlib
 import math
 import re
 from decimal import Decimal, localcontext
+from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp, parse_one
-from typing import List, Dict, Any, Optional, Set
+from sqlglot.tokens import TokenType
+from typing import List, Dict, Any, Optional, Set, Tuple
 from dataclasses import dataclass
 
 from .diagnostics import DiagnosticResult
+from .sql_filter_check import (
+    _FilterContext,
+    _declared_schema,
+    _dialect_families,
+    _unparen,
+    _unrestricted_or_operand,
+    setting_dependent_tokens,
+)
+from .sql_executable_comments import expand_executable_comments, has_executable_comment
+from .sql_extension_operators import extension_operators
+from .sql_function_catalogue import REACHING_TYPED_FUNCTIONS, TYPED_FUNCTIONS, built_in_only_elsewhere
+from .sql_schema_scope import COLUMN_MISSING, TABLE_MISSING, declared_schema, schema_scope_issues
+from .sql_work_bounds import (
+    MAX_AST_NODES,
+    MAX_QUERY_CHARS,
+    enclosing_selects,
+    query_too_long,
+    too_large,
+    tree_too_large,
+)
+from .sql_write_mode import statement_root, write_mode_refusal
 
 from .verification_context import VerificationContextDocument
 
@@ -34,21 +57,28 @@ CONSTRAINT_SCHEMA_PARSE_ERROR = "sql_verifier.schema_parse_error"
 CONSTRAINT_SCHEMA_VIOLATION = "sql_verifier.schema_violation"
 CONSTRAINT_EMPTY_BATCH = "sql_verifier.empty_batch"
 CONSTRAINT_UNEVALUATED_PREDICATE = "sql_verifier.unevaluated_predicate"
+# An OR in a filter has an operand that restricts no column to a value, so it
+# may be always true (GHSA-xpfc).
+CONSTRAINT_UNRESTRICTED_OR = "sql_verifier.unrestricted_or"
+# The query can be split into tokens differently by sqlglot and the database
+# (_AMBIGUOUS_TOKENIZATION), so what was analysed may not be what runs
+# (GHSA-xpfc).
+CONSTRAINT_AMBIGUOUS_TOKENIZATION = "sql_verifier.ambiguous_tokenization"
+# The query calls a function SQLVerifier does not know to compute only from
+# its arguments, so it may read files, the network or the environment
+# (GHSA-wgcp-398q-m296).
+CONSTRAINT_UNKNOWN_FUNCTION = "sql_verifier.unknown_function"
+UNKNOWN_FUNCTION = "unknown_function"
 # A filter predicate that reads no data but could not be worked out: it may
 # be always true, so the query is not admitted, though nothing proves malice.
 UNEVALUATED_PREDICATE = "unevaluated_constant_predicate"
+UNRESTRICTED_OR = "unrestricted_or_operand"
 
 # MySQL and MariaDB run the body of /*! ... */, /*!NNNNN ... */ and MariaDB's
 # /*M! ... */ comments; other engines, and SQLGlot, treat them as comments, so
 # SQL inside one escaped analysis (GHSA-q5g6-6cw2-cjm3). They are expanded
 # before analysis whatever the declared dialect: if the query reaches MySQL,
-# that body is what runs.
-_EXECUTABLE_COMMENT = re.compile(r"/\*M?!(?:\d{5,6})?(.*?)\*/", re.DOTALL)
-
-
-def expand_executable_comments(query: str) -> str:
-    """Replace each MySQL/MariaDB executable comment with the SQL inside it."""
-    return _EXECUTABLE_COMMENT.sub(lambda m: f" {m.group(1)} ", query)
+# that body is what runs (sql_executable_comments).
 
 
 # Forms where sqlglot and the database can split a query into statements
@@ -67,6 +97,22 @@ _AMBIGUOUS_TOKENIZATION = re.compile(r"\\|--(?![ \t\n\r\f\v])|/\*(?:(?!\*/).)*?/
 _EMPTY_STATEMENT_TYPES = tuple(
     t for t in (getattr(exp, "Semicolon", None),) if t is not None
 )
+
+
+def has_ambiguous_tokenization(query: str, dialect: str) -> bool:
+    """Whether sqlglot and the database may split *query* into tokens
+    differently, so that no analysis of it describes what runs: a form
+    ``_AMBIGUOUS_TOKENIZATION`` lists, in the query as given or with MySQL
+    executable comments expanded, or a token whose meaning a server setting
+    changes (a string in double quotes in MySQL, Spark and Hive; MySQL's
+    ||) (GHSA-xpfc-qm4c-xf6q)."""
+    expanded = expand_executable_comments(query)
+    return bool(
+        _AMBIGUOUS_TOKENIZATION.search(query)
+        or _AMBIGUOUS_TOKENIZATION.search(expanded)
+        or setting_dependent_tokens(query, dialect)
+        or setting_dependent_tokens(expanded, dialect)
+    )
 
 
 def has_stacked_statements(query: str, dialect: str) -> bool:
@@ -182,6 +228,403 @@ def _available_expression_types(*names: str) -> Set[type]:
         if (expression := getattr(exp, name, None)) is not None
     }
 
+
+# What a query may read besides the tables it names (GHSA-wgcp-398q-m296).
+# A list of functions that must not be called cannot cover every engine:
+# each has table functions that read files, URLs or other servers (DuckDB
+# read_csv, ClickHouse file and url, Databricks read_files, BigQuery
+# EXTERNAL_QUERY), some read a file named as a table (DuckDB FROM '/path' and
+# data.csv, Spark csv.`/path`), some run a program (Hive TRANSFORM ... USING)
+# and some functions reach the environment, a model or a secret, or run SQL
+# held in a string (DuckDB getenv, Hive reflect, BigQuery AI.GENERATE,
+# Databricks secret, PostgreSQL query_to_xml). So a query is admitted only
+# when what it reads and calls is known to stay inside the database:
+# tables, subqueries, VALUES, UNNEST and the row generators below; functions
+# sqlglot parses into a kind listed in sql_function_catalogue; and functions
+# sqlglot does not know only when they are listed here as computing from
+# their arguments. A call through a schema, package, object or type
+# (dbo.format, name.ToString(), MyType::fn(x)), a name applied with
+# ClickHouse APPLY, and in Oracle a qualified name that names no table in the
+# query (UTL_INADDR.GET_HOST_NAME, a call without brackets) can be any
+# function, so none is known. A sequence (seq.NEXTVAL), a server setting
+# (@@datadir), DuckDB SUMMARIZE or DESCRIBE of a file, and a Spark or Hive
+# ${...}, which the engine replaces with a variable, a setting or the
+# environment before it parses the query, reach outside too.
+
+# Table functions that only generate rows from their arguments.
+VALUE_TABLE_FUNCTIONS = frozenset({
+    "generate_series", "generateseries", "explodinggenerateseries", "range", "numbers", "zeros",
+    "generator", "generate_subscripts", "regexp_split_to_table", "string_to_table", "string_split",
+    "json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+    "json_each", "jsonb_each", "json_each_text", "jsonb_each_text", "json_to_recordset", "jsonb_to_recordset",
+    "json_populate_recordset", "jsonb_populate_recordset", "openjson", "splittotable", "strtoksplittotable",
+    "flatten", "explode", "explodeouter", "posexplode", "posexplodeouter", "inline", "stack",
+    "generatedatearray", "generatetimestamparray", "jsontable", "xmltable", "unnest",
+})
+# Functions sqlglot does not know that compute only from their arguments.
+# Left out on purpose: anything that reads or changes state outside the row
+# (nextval, setval, last_insert_rowid, changes), reports on the server or
+# session (version, current_setting, currentDatabase), sleeps or loops
+# (sleep, benchmark), runs SQL held in a string (query_to_xml, crosstab), or
+# reaches files, the network or the environment.
+KNOWN_VALUE_FUNCTIONS = frozenset({
+    # PostgreSQL
+    "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array", "json_object",
+    "jsonb_object", "row_to_json", "to_json", "to_jsonb", "json_agg", "jsonb_agg", "json_object_agg",
+    "jsonb_object_agg", "json_array_length", "jsonb_array_length", "jsonb_set", "jsonb_insert", "jsonb_typeof",
+    "json_typeof", "jsonb_strip_nulls", "json_strip_nulls", "jsonb_pretty", "jsonb_extract_path",
+    "jsonb_extract_path_text", "json_extract_path", "json_extract_path_text", "array_to_json",
+    "jsonb_path_query", "jsonb_path_query_first", "jsonb_path_query_array", "jsonb_path_exists",
+    "jsonb_path_match", "json_populate_record", "jsonb_populate_record",
+    "age", "date_bin", "date_part", "make_date", "make_time", "make_timestamp", "make_timestamptz",
+    "make_interval", "justify_days", "justify_hours", "justify_interval", "clock_timestamp",
+    "statement_timestamp", "transaction_timestamp", "isfinite", "array_to_string", "string_to_array",
+    "array_position", "array_positions", "array_remove", "array_replace", "array_append", "array_prepend",
+    "array_cat", "cardinality", "array_dims", "array_upper", "array_lower", "array_ndims",
+    "regexp_split_to_array", "regexp_match", "regexp_matches", "btrim", "translate", "quote_ident",
+    "quote_literal", "quote_nullable", "format", "starts_with", "chr", "ascii", "overlay", "to_hex",
+    "encode", "decode", "sha224", "sha256", "sha384", "sha512", "width_bucket", "div", "gcd", "lcm",
+    "factorial", "sign", "trunc", "cbrt", "degrees", "radians", "pi", "num_nonnulls", "num_nulls",
+    "octet_length", "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
+    "websearch_to_tsquery", "ts_rank", "ts_rank_cd", "ts_headline", "every", "pg_typeof",
+    # MySQL and MariaDB
+    "now", "sysdate", "curtime", "utc_timestamp", "utc_date", "utc_time", "unix_timestamp", "field",
+    "find_in_set", "truncate", "elt", "conv", "bin", "oct", "soundex", "space", "timestampadd",
+    "period_add", "period_diff", "makedate", "maketime", "sec_to_time", "time_to_sec", "to_days",
+    "from_days", "weekday", "dayname", "monthname", "quarter", "yearweek", "json_unquote", "json_contains",
+    "json_length", "json_keys", "json_array", "json_valid", "json_search", "json_set", "json_insert",
+    "json_replace", "json_remove", "json_merge_preserve", "json_merge_patch", "any_value", "bit_count",
+    "inet_aton", "inet_ntoa", "uuid", "st_x", "st_y",
+    # SQLite
+    "date", "time", "datetime", "julianday", "strftime", "printf", "total", "quote", "unixepoch",
+    "timediff", "likely", "unlikely", "likelihood", "zeroblob", "char", "unicode", "json_group_array",
+    "json_group_object",
+    # DuckDB
+    "histogram", "list_aggregate", "list_sort", "list_reverse_sort", "list_distinct", "list_transform",
+    "list_filter", "list_reduce", "list_slice", "list_extract", "list_contains", "list_position",
+    "string_split", "len", "epoch_ms", "approx_quantile", "bar",
+    # Oracle
+    "nvl2", "to_date", "to_number", "add_months", "months_between", "lengthb", "substrb", "listagg",
+    "regexp_substr", "regexp_instr", "regexp_count", "regexp_replace",
+    # SQL Server
+    "getdate", "getutcdate", "sysdatetime", "datename", "datepart", "eomonth", "charindex", "patindex",
+    "newid", "datefromparts", "choose", "quotename", "isjson",
+    # Snowflake
+    "hash", "ratio_to_report", "to_timestamp_ntz", "to_timestamp_ltz", "to_timestamp_tz", "try_to_number",
+    "try_to_date", "try_to_timestamp", "uniform", "seq1", "seq2", "seq4", "seq8",
+    # BigQuery
+    "st_geogpoint", "st_geogfromgeojson", "ieee_divide",
+    # Hive and Spark
+    "date_format", "from_unixtime", "size", "collect_list", "collect_set", "get_json_object", "from_json",
+    "named_struct", "sort_array", "element_at", "array_contains", "posexplode", "explode", "pmod",
+    # ClickHouse
+    "tostring", "tofixedstring", "todate", "todatetime", "todatetime64", "tostartofmonth", "tostartofday",
+    "tostartofweek", "tostartofhour", "tostartofyear", "tostartofquarter", "tostartofminute",
+    "tostartoffiveminutes", "tostartofinterval", "toyear", "toquarter", "tomonth", "toweek", "toisoweek",
+    "toyearweek", "todayofmonth", "todayofweek", "todayofyear", "tohour", "tominute", "tosecond",
+    "toyyyymm", "toyyyymmdd", "tounixtimestamp", "formatdatetime", "parsedatetimebesteffort",
+    "parsedatetimebesteffortornull", "now64", "today", "yesterday", "adddays", "addhours", "addminutes",
+    "addseconds", "addweeks", "addmonths", "addyears", "subtractdays", "subtracthours", "subtractminutes",
+    "subtractseconds", "subtractweeks", "subtractmonths", "subtractyears", "uniq", "uniqexact",
+    "uniqcombined", "quantileexact", "topk", "grouparray", "groupuniqarray", "anylast", "anyheavy",
+    "multiif", "tofloat32", "tofloat64", "toint8", "toint16", "toint32", "toint64", "touint8", "touint16",
+    "touint32", "touint64", "todecimal32", "todecimal64", "todecimal128", "totypename", "intdiv",
+    "intdivorzero", "modulo", "hasany", "hasall", "has", "empty", "notempty", "replaceall", "replaceone",
+    "replaceregexpall", "replaceregexpone", "splitbychar", "splitbystring", "arraystringconcat",
+    "arrayjoin", "arrayelement", "arraymap", "arrayuniq", "arraysort", "arrayreversesort", "lengthutf8", "lowerutf8",
+    "upperutf8", "positioncaseinsensitive", "siphash64", "xxhash64", "murmurhash3_64",
+    "runningdifference", "jsonextractstring", "jsonextractint", "jsonextractfloat", "jsonextractbool",
+    "jsonextractraw", "jsonhas", "formatreadablesize", "formatreadablequantity", "generateuuidv4",
+    "countif", "sumif", "avgif",
+})
+# Characters a table's name does not hold and a path, URL or stage does.
+_PATH_CHARACTERS = frozenset("/\\:@~.{}?")
+# A table qualified by one of these is a file read through a data source or
+# storage plugin (Spark text.`/path`, Drill dfs.tmp.file).
+FILE_SOURCE_PREFIXES = frozenset({
+    "text", "csv", "tsv", "json", "parquet", "orc", "avro", "binaryfile", "delta", "iceberg", "hudi",
+    "jdbc", "xml", "image", "libsvm", "dfs", "cp", "s3", "hdfs", "file",
+})
+# A qualified name ending in one of these is read as a file by DuckDB
+# (FROM data.csv) or one of its extensions (spatial, Excel, Arrow) when no
+# such table exists.
+FILE_EXTENSIONS = frozenset({
+    "csv", "tsv", "psv", "tab", "tbl", "txt", "dat", "log", "json", "jsonl", "ndjson", "geojson", "parquet",
+    "parq", "pq", "orc", "avro", "arrow", "ipc", "feather", "lance", "xlsx", "xls", "ods", "xml", "html",
+    "yaml", "yml", "shp", "dbf", "gpkg", "kml", "gml", "fgb", "osm", "pbf", "tif", "tiff", "gz", "zst",
+    "bz2", "xz", "lz4", "zip", "tar", "db", "sqlite", "sqlite3", "duckdb", "mdb", "accdb", "sav", "dta",
+    "sas7bdat", "gpx", "dxf", "dgn", "kmz", "mif", "e00", "gdb", "vrt", "topojson", "geojsonl", "geojsons",
+    "mvt", "pmtiles", "mbtiles",
+})
+_TABLE_FROM_ROWS = tuple(_available_expression_types("TableFromRows"))
+_QUERY_TRANSFORMS = tuple(_available_expression_types("QueryTransform"))
+# DuckDB SUMMARIZE and DESCRIBE read what they are given: a file when it is
+# a string.
+_SUMMARIES = tuple(_available_expression_types("Summarize", "Describe"))
+_APPLIES = tuple(_available_expression_types("Apply"))
+_SCOPE_RESOLUTIONS = tuple(_available_expression_types("ScopeResolution"))
+_SESSION_PARAMETERS = tuple(_available_expression_types("SessionParameter"))
+_SEQUENCE_STEPS = frozenset({"nextval", "currval"})
+_PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# Reasons are reported by name and capped, so a refusal stays small.
+MAX_REASONS = 20
+
+
+def _label(node: exp.Expression) -> str:
+    """A short name for *node* in a reason."""
+    if isinstance(node, exp.Anonymous):
+        return str(node.name)[:60]
+    if isinstance(node, exp.Func):
+        return node.key[:60]
+    return node.sql()[:60]
+
+
+def _value_table_function(source: Optional[exp.Expression]) -> bool:
+    """Whether *source*, a function used as a table, only generates rows."""
+    if isinstance(source, exp.Anonymous):
+        return str(source.name).lower() in VALUE_TABLE_FUNCTIONS
+    return isinstance(source, exp.Func) and source.key in VALUE_TABLE_FUNCTIONS
+
+
+def _table_reads(table: exp.Table) -> Tuple[List[str], List[str]]:
+    """(reads outside the database, reads not known to stay inside) of one
+    table reference."""
+    source = table.this
+    qualifiers = [
+        part.name.lower() for part in (table.args.get("db"), table.args.get("catalog"))
+        if isinstance(part, exp.Identifier)
+    ]
+    if source is None:
+        # ROWS FROM (...): each item is a table of its own, read on its own.
+        return [], ([] if table.args.get("rows_from") else ["a table with no name"])
+    if not isinstance(source, exp.Identifier):
+        if qualifiers or not _value_table_function(source):
+            return [], [f"'{_label(source)}' used as a table"]
+        return [], []
+    name = source.name
+    reads: List[str] = []
+    unknown: List[str] = []
+    alias = table.args.get("alias")
+    # DuckDB reads (SHOW 'file') as SHOW of that file; sqlglot reads it as a
+    # table SHOW with the file as its alias.
+    alias_names = [] if alias is None else [alias.name, *(part.name for part in alias.args.get("columns") or [])]
+    if any(_PATH_CHARACTERS & set(part) for part in [name, *qualifiers]):
+        reads.append(f"'{name[:60]}' names a file, URL or stage, not a table")
+    elif any(_PATH_CHARACTERS & set(part) for part in alias_names):
+        reads.append(f"'{name[:60]}' is followed by a file, URL or stage")
+    elif set(qualifiers) & FILE_SOURCE_PREFIXES:
+        reads.append(f"'{name[:60]}' is read from files through '{qualifiers[0]}'")
+    elif qualifiers and name.lower() in FILE_EXTENSIONS:
+        reads.append(f"'{qualifiers[0][:60]}.{name[:60]}' names a file")
+    if alias is not None and alias.args.get("columns") and not alias.name:
+        unknown.append(f"'{name[:60]}(...)' is written as a call but read as a table")
+    return reads, unknown
+
+
+def _function_unknown(node: exp.Func, dialect: str | None = None) -> bool:
+    """Whether *node* is a call not known to compute only from its
+    arguments: a call through a schema, package, object or type, a name
+    sqlglot does not know and that is not listed, a kind not in the
+    catalogue, or one built in only in another dialect."""
+    if isinstance(node.parent, exp.Dot) and node.arg_key == "expression":
+        return True
+    if _SCOPE_RESOLUTIONS and isinstance(node.parent, _SCOPE_RESOLUTIONS) and node.arg_key == "expression":
+        return True
+    if isinstance(node, exp.Anonymous):
+        name = str(node.name).lower()
+        return name not in KNOWN_VALUE_FUNCTIONS | VALUE_TABLE_FUNCTIONS or built_in_only_elsewhere(name, dialect)
+    return node.key not in TYPED_FUNCTIONS or built_in_only_elsewhere(node.key, dialect)
+
+
+def _in_family(dialect: Optional[str], family: str) -> bool:
+    """Whether *dialect* is or extends Oracle (*family* "oracle") or Hive
+    ("hive", which Spark and Databricks extend). A dialect that does not
+    resolve counts, so the family's check still runs."""
+    try:
+        resolved = sqlglot.Dialect.get_or_raise(dialect)
+        if family == "oracle":
+            from sqlglot.dialects.oracle import Oracle as Family
+        else:
+            from sqlglot.dialects.hive import Hive as Family
+    except Exception:  # noqa: BLE001 - an unknown dialect gets the check
+        return True
+    return isinstance(resolved, Family)
+
+
+@lru_cache(maxsize=1024)
+def _applied_name_unknown(name: str, dialect: Optional[str]) -> bool:
+    """Whether *name*, applied to columns with ClickHouse APPLY, is not known
+    to compute only from its arguments: it is read as a call of that name.
+    Cached, so many APPLYs of one name parse it once."""
+    if not _PLAIN_NAME.fullmatch(name):
+        return True
+    if name.lower() in KNOWN_VALUE_FUNCTIONS:
+        return built_in_only_elsewhere(name.lower(), dialect)
+    try:
+        call = sqlglot.parse_one(f"SELECT {name}(x)", read=dialect).find(exp.Func)
+    except Exception:  # noqa: BLE001 - not a call sqlglot reads
+        return True
+    return call is None or call.key in REACHING_TYPED_FUNCTIONS or _function_unknown(call, dialect)
+
+
+_DERIVED_ARGS = frozenset({"from", "from_", "joins"})
+
+
+def _sources_of(select: exp.Select) -> List[exp.Expression]:
+    """The sources in the FROM and JOINs of one query block."""
+    from_ = select.args.get("from_") or select.args.get("from")
+    sources = [] if from_ is None else [from_.this]
+    return sources + [join.this for join in select.args.get("joins") or []]
+
+
+def _visible_sources(node: exp.Expression) -> List[exp.Expression]:
+    """The sources a qualifier at *node* can name: those of its own query
+    block and of every block it is correlated with. A CTE body, and a
+    subquery in FROM or a join that is not LATERAL, see no block around
+    them."""
+    visible: List[exp.Expression] = []
+    inside_block = lateral = False
+    child, parent = node, node.parent
+    while parent is not None and not isinstance(parent, exp.CTE):
+        if isinstance(parent, exp.Lateral):
+            lateral = True
+        if isinstance(parent, exp.Select):
+            if inside_block and child.arg_key in _DERIVED_ARGS and not lateral:
+                break
+            visible += _sources_of(parent)
+            inside_block, lateral = True, False
+        child, parent = parent, parent.parent
+    return visible
+
+
+def _qualifier_unknown(column: exp.Column) -> bool:
+    """Whether the qualifier of *column* names no source it can see. Oracle
+    then reads it as a schema or package and calls a function of the
+    column's name with no arguments (``utl_inaddr.get_host_name``). A
+    schema in the qualifier must be that of a table written with it and no
+    alias."""
+    if column.args.get("catalog") is not None:
+        return True
+    table, schema = column.table.lower(), column.text("db").lower()
+    for source in _visible_sources(column):
+        if not schema and source.alias_or_name.lower() == table:
+            return False
+        if (
+            schema and isinstance(source, exp.Table) and not source.alias
+            and source.name.lower() == table and source.text("db").lower() == schema
+        ):
+            return False
+    return True
+
+
+def external_reads(parsed: exp.Expression, dialect: Optional[str] = None) -> Tuple[List[str], List[str]]:
+    """(what the query reads outside the database, what it reads or calls
+    that is not known to stay inside), each a short reason, each at most
+    ``MAX_REASONS``. Both empty when the query reads only tables and calls
+    only known functions."""
+    reads: List[str] = []
+    unknown: List[str] = []
+    for table in parsed.find_all(exp.Table):
+        table_reads, table_unknown = _table_reads(table)
+        reads += table_reads
+        unknown += table_unknown
+    if _TABLE_FROM_ROWS:
+        unknown += [
+            f"'{_label(node.this)}' used as a table" for node in parsed.find_all(*_TABLE_FROM_ROWS)
+            if not _value_table_function(node.this)
+        ]
+    if _QUERY_TRANSFORMS:
+        reads += ["a script TRANSFORM runs a program" for _ in parsed.find_all(*_QUERY_TRANSFORMS)]
+    if _SUMMARIES:
+        reads += [
+            f"{node.key.upper()} of something other than a table or query reads it from outside the database"
+            for node in parsed.find_all(*_SUMMARIES)
+            if not isinstance(node.this, (exp.Table, exp.Query, exp.Values))
+        ]
+    if _APPLIES:
+        for node in parsed.find_all(*_APPLIES):
+            applied = node.expression
+            if isinstance(applied, exp.Var):
+                if _applied_name_unknown(applied.name, dialect):
+                    unknown.append(f"'{applied.name[:60]}' applied with APPLY")
+            elif not isinstance(applied, (exp.Func, exp.Lambda)):
+                unknown.append("an APPLY of something other than a function")
+    if _SCOPE_RESOLUTIONS:
+        unknown += [f"'{_label(node)}' (a call through a type)" for node in parsed.find_all(*_SCOPE_RESOLUTIONS)]
+    if _SESSION_PARAMETERS:
+        unknown += [f"'@@{node.name[:60]}' (a server setting)" for node in parsed.find_all(*_SESSION_PARAMETERS)]
+    # @@name in T-SQL and BigQuery: a server or session value.
+    unknown += [
+        f"'@@{node.name[:60]}' (a server value)" for node in parsed.find_all(exp.Parameter)
+        if isinstance(node.this, exp.Parameter)
+    ]
+    # A PostgreSQL operator runs a function: OPERATOR(public.+) that schema's
+    # (pg_catalog, written exactly so, is the built-in one), and one without a
+    # schema that sqlglot keeps as an operator (<=>, which pgvector defines)
+    # whichever the search path finds. A cast to a type that is not built in
+    # may run the function its CREATE CAST names (or, in SQL Server, the
+    # type's own code). A cast of NULL (json_populate_record(NULL::users, ...)) runs none.
+    unknown += [
+        f"'{_label(node)}' (an operator a schema or an extension defines)" for node in parsed.find_all(exp.Operator)
+        if str(node.args.get("operator") or "").rpartition(".")[0] != "pg_catalog"
+    ]
+    unknown += [
+        f"'{_label(node)}' (a cast to a type that is not built in)" for node in parsed.find_all(exp.DataType)
+        if node.this == exp.DataType.Type.USERDEFINED
+        and not (isinstance(node.parent, exp.Cast) and isinstance(node.parent.this, exp.Null))
+    ]
+    oracle = dialect is not None and _in_family(dialect, "oracle")
+    for column in parsed.find_all(exp.Column):
+        if column.name.lower() in _SEQUENCE_STEPS:
+            reads.append(f"'{_label(column)}' advances or reads a sequence")
+        elif oracle and column.table and _qualifier_unknown(column):
+            # Oracle calls a function with no arguments without brackets.
+            unknown.append(f"'{_label(column)}' (a call through a package or schema)")
+    for node in parsed.find_all(exp.Func):
+        if node.key in REACHING_TYPED_FUNCTIONS:
+            reads.append(f"'{node.key}' reaches outside the database")
+        elif _function_unknown(node, dialect):
+            unknown.append(f"'{_label(node)}'")
+    return list(dict.fromkeys(reads))[:MAX_REASONS], list(dict.fromkeys(unknown))[:MAX_REASONS]
+
+
+def quoted_calls(sql: str, dialect: str, parsed: Optional[exp.Expression] = None) -> List[str]:
+    """Quoted names written as a call (``"FORMAT"(x)``, ``[fn](x)``): a quoted
+    name is case-sensitive, so it can name a function other than the one
+    sqlglot reads it as. A quoted name that *parsed* (the tree of *sql*)
+    reads as the alias of a table, subquery or CTE with its columns is not
+    a call. Coming after AS is not enough: ``DEFINE a AS "upper"(name)`` in
+    MATCH_RECOGNIZE is a call."""
+    try:
+        tokens = sqlglot.Dialect.get_or_raise(dialect).tokenize(sql)
+    except Exception:  # noqa: BLE001 - the parse check reports it
+        return []
+    aliases = set()
+    if parsed is not None:
+        aliases = {
+            alias.this.meta.get("start")
+            for alias in parsed.find_all(exp.TableAlias)
+            if isinstance(alias.this, exp.Identifier) and alias.args.get("columns")
+        }
+        aliases.discard(None)
+    found: List[str] = []
+    for token, after in zip(tokens, [*tokens[1:], None]):
+        if (
+            token.token_type == TokenType.IDENTIFIER
+            and after is not None and after.token_type == TokenType.L_PAREN
+            and token.start not in aliases
+        ):
+            found.append(f"'{token.text[:60]}' (a quoted name written as a call)")
+    return list(dict.fromkeys(found))[:MAX_REASONS]
+
+
+def substituted_variables(sql: str, dialect: str) -> List[str]:
+    """A ``${...}`` in Spark, Databricks or Hive: the engine replaces it,
+    before it parses the query, with a variable, a setting or the
+    environment (``${env:HOME}``), so what runs is not what was read."""
+    if "${" in sql and _in_family(dialect, "hive"):
+        return ["'${...}' is replaced by the engine with a variable, a setting or the environment"]
+    return []
 
 class _NotConstant(Exception):
     """A node could not be folded to a column-free constant value."""
@@ -574,12 +1017,40 @@ def _unevaluated_data_free_predicates(parsed: exp.Expression):
             yield predicate
 
 
-def _enclosing_select(node: exp.Expression) -> Optional[exp.Expression]:
-    """The nearest ancestor Select of *node*, or None."""
-    parent = node.parent
-    while parent is not None and not isinstance(parent, exp.Select):
-        parent = parent.parent
-    return parent
+def _passes_columns_through(query: Optional[exp.Expression]) -> bool:
+    """Whether the subquery or bracketed join *query* gives its alias every
+    column of the tables in it: anything but a SELECT, or a set operation
+    of SELECTs, whose select list names its columns."""
+    query = _unparen(query)
+    if isinstance(query, exp.Subquery):
+        return _passes_columns_through(query.this)
+    if isinstance(query, exp.Select):
+        return any(
+            isinstance(item, exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star))
+            for item in query.expressions
+        )
+    if isinstance(query, (exp.Union, exp.Except, exp.Intersect)):
+        return _passes_columns_through(query.this) or _passes_columns_through(query.expression)
+    return True
+
+
+def _aliases_to_tables(parsed: exp.Expression) -> Dict[str, Set[str]]:
+    """Each table name and alias in *parsed* with the tables of the database
+    it stands for (GHSA-xpfc). An alias used for several tables (one in a
+    subquery) stands for each, and the alias of a bracketed join, or of a
+    subquery that selects a star, for every table in it."""
+    mapping: Dict[str, Set[str]] = {}
+    for tbl in parsed.find_all(exp.Table):
+        real = tbl.name.lower()
+        mapping.setdefault(real, set()).add(real)
+        if tbl.alias:
+            mapping.setdefault(tbl.alias.lower(), set()).add(real)
+    for subquery in parsed.find_all(exp.Subquery):
+        if subquery.alias and _passes_columns_through(subquery.this):
+            mapping.setdefault(subquery.alias.lower(), set()).update(
+                tbl.name.lower() for tbl in subquery.find_all(exp.Table)
+            )
+    return mapping
 
 
 @dataclass
@@ -628,7 +1099,10 @@ class SQLVerifier:
         allow_destructive (bool): Whether to allow destructive commands.
     """
     
-    # Destructive commands (Blocked by default)
+    # Destructive commands (Blocked by default). ``Into`` is SELECT ... INTO,
+    # which creates a table and writes the selected rows into it: sqlglot
+    # parses it as a Select, so it is found only by its Into node
+    # (GHSA-6m2h-98rq-4f53).
     DESTRUCTIVE_COMMANDS = _available_expression_types(
         "Drop",
         "Delete",
@@ -639,6 +1113,7 @@ class SQLVerifier:
         "TruncateTable",
         "Create",
         "Merge",
+        "Into",
     )
 
     # Administrative / permission / side-effecting statement families. Blocked
@@ -706,7 +1181,9 @@ class SQLVerifier:
         self, 
         blocked_columns: Optional[Set[str]] = None,
         complexity_limits: Optional[Dict[str, int]] = None,
-        allow_destructive: bool = False
+        allow_destructive: bool = False,
+        max_query_chars: int = MAX_QUERY_CHARS,
+        max_ast_nodes: int = MAX_AST_NODES,
     ):
         """
         Initialize SQL Verifier.
@@ -715,6 +1192,7 @@ class SQLVerifier:
             blocked_columns: Additional columns to block.
             complexity_limits: Override default complexity limits.
             allow_destructive: If True, allow UPDATE/INSERT (for admin contexts).
+            max_query_chars, max_ast_nodes: see sql_work_bounds.
 
         Example:
             >>> verifier = SQLVerifier(blocked_columns={"ssn", "password"})
@@ -722,6 +1200,8 @@ class SQLVerifier:
         self.blocked_columns = self.DEFAULT_SENSITIVE_COLUMNS.union(blocked_columns or set())
         self.limits = {**self.DEFAULT_LIMITS, **(complexity_limits or {})}
         self.allow_destructive = allow_destructive
+        self.max_query_chars = max_query_chars
+        self.max_ast_nodes = max_ast_nodes
 
     @staticmethod
     def _constraint_id(issue_types: Set[str], malicious: bool, is_valid: bool) -> str:
@@ -733,10 +1213,14 @@ class SQLVerifier:
             return CONSTRAINT_SCHEMA_PARSE_ERROR
         if malicious:
             return CONSTRAINT_MALICIOUS
-        if "schema_table_missing" in issue_types:
+        if issue_types & {TABLE_MISSING, COLUMN_MISSING}:
             return CONSTRAINT_SCHEMA_VIOLATION
+        if UNKNOWN_FUNCTION in issue_types:
+            return CONSTRAINT_UNKNOWN_FUNCTION
         if UNEVALUATED_PREDICATE in issue_types:
             return CONSTRAINT_UNEVALUATED_PREDICATE
+        if UNRESTRICTED_OR in issue_types:
+            return CONSTRAINT_UNRESTRICTED_OR
         return CONSTRAINT_SQL_VALID if is_valid else CONSTRAINT_COMPLEXITY_LIMIT_EXCEEDED
 
     def verify_sql(
@@ -781,9 +1265,28 @@ class SQLVerifier:
             >>> print(result.developer_fields.get("is_valid"))
             True
         """
+        if query_too_long(query, self.max_query_chars):
+            return too_large("characters", self.max_query_chars)
         # 1. Parse Query, with MySQL/MariaDB executable comments expanded.
-        executable_comments = bool(_EXECUTABLE_COMMENT.search(query))
+        executable_comments = has_executable_comment(query)
         analysed = expand_executable_comments(query) if executable_comments else query
+        # Where sqlglot and the database may split the query into tokens
+        # differently (MySQL reads "--1 OR 1=1" as code, sqlglot as a
+        # comment; with ANSI_QUOTES it reads "name" as a column, sqlglot as a
+        # string), no analysis of it describes what runs (GHSA-xpfc).
+        if has_ambiguous_tokenization(query, dialect):
+            return DiagnosticResult.blocked(
+                agent_message=(
+                    "SQL verification could not be completed because the query can be "
+                    "read in more than one way."
+                ),
+                developer_fields={
+                    "constraint_id": CONSTRAINT_AMBIGUOUS_TOKENIZATION,
+                    "is_valid": False,
+                    "issues": [{"severity": "CRITICAL", "description": "Ambiguous tokenisation"}],
+                    "engine": "SQLGlot-AST-Scanner",
+                },
+            )
         try:
             parsed_query = _parse_query(analysed, dialect)
         except Exception as exc:  # noqa: BLE001 — fail-closed by design
@@ -801,16 +1304,42 @@ class SQLVerifier:
                 },
             )
 
+        # Some sqlglot versions read the TABLE statement (TABLE users, every
+        # column of every row) as a column named TABLE. TABLE is reserved in
+        # most dialects, so an unquoted one is taken to mean the parse is not
+        # the query; a ClickHouse column named table must then be quoted
+        # (GHSA-xpfc).
+        if any(
+            not identifier.quoted and identifier.name.upper() == "TABLE"
+            for identifier in parsed_query.find_all(exp.Identifier)
+        ):
+            return DiagnosticResult.blocked(
+                agent_message=(
+                    "SQL verification could not be completed because the query "
+                    "could not be parsed."
+                ),
+                developer_fields={
+                    "constraint_id": CONSTRAINT_PARSE_ERROR,
+                    "is_valid": False,
+                    "error_type": "MisreadStatement",
+                    "issues": [{"severity": "CRITICAL", "description": "TABLE statement misread"}],
+                    "engine": "SQLGlot-AST-Scanner",
+                },
+            )
+
+        if tree_too_large(parsed_query, self.max_ast_nodes):
+            return too_large("syntax tree nodes", self.max_ast_nodes)
+
         # 2..7 Analysis — unexpected failures fail closed as execution errors.
         try:
             issues: List[SQLIssue] = []
 
             issues.extend(self._check_command_type(parsed_query))
-            issues.extend(self._check_dangerous_functions(parsed_query))
+            issues.extend(self._check_dangerous_functions(parsed_query, analysed, dialect))
             issues.extend(self._check_column_access(parsed_query))
             # The query as given: the stacked check expands executable
             # comments itself, and must also see what expansion hides.
-            issues.extend(self._check_injection_patterns(parsed_query, query, dialect))
+            issues.extend(self._check_injection_patterns(parsed_query, query, dialect, schema_ddl))
 
             complexity = self._analyze_complexity(parsed_query)
 
@@ -943,22 +1472,13 @@ class SQLVerifier:
     # =========================================================================
     
     def _check_command_type(self, parsed_query: exp.Expression) -> List[SQLIssue]:
-        """Check for blocked command types across the WHOLE parse tree.
-
-        Classifying by the root node alone let a data-modifying or administrative
-        statement hide in a CTE or subquery — ``WITH d AS (DELETE FROM t
-        RETURNING *) SELECT * FROM d`` has a ``Select`` root yet runs the DELETE —
-        and let whole statement families (COPY/ATTACH/PRAGMA/…) that sit in
-        neither deny set pass as safe (GHSA-6p94). This walks every node and,
-        when destructive ops are not allowed, also fails closed on any top-level
-        statement that is not a recognized read-only query type.
+        """Blocked command types anywhere in the tree, not only at the root:
+        a DELETE in a CTE runs too (GHSA-6p94). The root must be a read-only
+        query, or with destructive ops a query or a data change (GHSA-4527).
         """
         issues = []
-
-        node_types = set()
-        for item in parsed_query.walk():
-            node = item[0] if isinstance(item, tuple) else item
-            node_types.add(type(node))
+        node_types = {type(item[0] if isinstance(item, tuple) else item) for item in parsed_query.walk()}
+        admin = tuple(self.ADMIN_COMMANDS)
 
         if not self.allow_destructive:
             for query_type in sorted(node_types & self.DESTRUCTIVE_COMMANDS, key=lambda c: c.__name__):
@@ -969,7 +1489,7 @@ class SQLVerifier:
                     recommendation="Use parameterized API endpoints for data modification."
                 ))
 
-        for query_type in sorted(node_types & self.ADMIN_COMMANDS, key=lambda c: c.__name__):
+        for query_type in sorted({t for t in node_types if issubclass(t, admin)}, key=lambda c: c.__name__):
             issues.append(SQLIssue(
                 severity="CRITICAL",
                 issue_type="admin_command",
@@ -977,12 +1497,16 @@ class SQLVerifier:
                 recommendation="Administrative operations must be performed through secure channels."
             ))
 
-        # Fail closed: when destructive ops are not allowed, the top-level
-        # statement must be a recognized read-only query type. A COPY/ATTACH/
-        # PRAGMA or any statement type we do not model is blocked here rather than
-        # waved through — unless it was already flagged above (GHSA-6p94).
-        root_type = type(parsed_query)
-        already_flagged = root_type in self.DESTRUCTIVE_COMMANDS or root_type in self.ADMIN_COMMANDS
+        root_type = type(statement_root(parsed_query))
+        already_flagged = root_type in self.DESTRUCTIVE_COMMANDS or issubclass(root_type, admin)
+        refused = self.allow_destructive and not issubclass(root_type, admin) and write_mode_refusal(parsed_query)
+        if refused:
+            issues.append(SQLIssue(
+                severity="CRITICAL",
+                issue_type="admin_command",
+                description=f"'{refused}' is neither a query nor a data change; it is blocked.",
+                recommendation="Administrative operations must be performed through secure channels."
+            ))
         if (not self.allow_destructive
                 and root_type not in self.READ_ONLY_ROOT_TYPES
                 and not already_flagged):
@@ -996,11 +1520,18 @@ class SQLVerifier:
 
         return issues
     
-    def _check_dangerous_functions(self, parsed_query: exp.Expression) -> List[SQLIssue]:
+    def _check_dangerous_functions(
+        self, parsed_query: exp.Expression, query: Optional[str] = None, dialect: str = "postgres"
+    ) -> List[SQLIssue]:
         """Block a call to a function that reads or writes files, loads code
         or reaches the OS or another server (GHSA-45jv-2j44-4c2q). Such a
-        call makes a SELECT unsafe, so it is blocked whatever the policy."""
-        return [
+        call makes a SELECT unsafe, so it is blocked whatever the policy.
+
+        A list of such functions cannot cover every engine, so the query is
+        also refused when it reads anything but tables (a table function, a
+        file, URL or stage named as a table) or calls a function not known
+        to compute only from its arguments (GHSA-wgcp-398q-m296)."""
+        issues = [
             SQLIssue(
                 severity="CRITICAL",
                 issue_type="dangerous_function",
@@ -1009,6 +1540,36 @@ class SQLVerifier:
             )
             for name in sorted(sql_function_names(parsed_query) & DANGEROUS_SQL_FUNCTIONS)
         ]
+        reads, unknown = external_reads(parsed_query, dialect)
+        if query is not None:
+            reads += substituted_variables(query, dialect)
+            unknown = list(dict.fromkeys(
+                unknown + quoted_calls(query, dialect, parsed_query) + extension_operators(query, dialect)
+            ))
+        issues += [
+            SQLIssue(
+                severity="CRITICAL",
+                issue_type="dangerous_function",
+                description=f"Blocked: {read}.",
+                recommendation="Read from the database's tables only.",
+            )
+            for read in reads
+        ]
+        issues += [
+            SQLIssue(
+                severity="CRITICAL",
+                issue_type=UNKNOWN_FUNCTION,
+                description=(
+                    f"Not known to stay inside the database: {reason}. It may read files, "
+                    "the network or the environment."
+                ),
+                recommendation="Use a standard SQL function, or verify the query without it.",
+            )
+            for reason in unknown
+        ]
+        # Named calls first, then reads, then unknown calls: a refusal stays
+        # small however many there are.
+        return issues[:MAX_REASONS]
 
     # =========================================================================
     # Column Access Control
@@ -1035,9 +1596,14 @@ class SQLVerifier:
     # =========================================================================
     
     def _check_injection_patterns(
-        self, parsed_query: exp.Expression, raw_query: str, dialect: str = "postgres"
+        self,
+        parsed_query: exp.Expression,
+        raw_query: str,
+        dialect: str = "postgres",
+        schema_ddl: Optional[str] = None,
     ) -> List[SQLIssue]:
-        """Detect SQL injection patterns."""
+        """Detect SQL injection patterns. ``schema_ddl``, when given, says
+        which names are columns of which tables for the OR check."""
         issues = []
         
         # Tautology detection by VALUE, not by matching a fixed set of AST
@@ -1074,6 +1640,25 @@ class SQLVerifier:
                     issue_type="injection_or_true",
                     description="Always-true OR operand detected. Likely injection attempt."
                 ))
+
+        # An OR operand that restricts no column to a value may be always
+        # true, so it is not admitted (GHSA-xpfc). Once is enough.
+        unrestricted = _unrestricted_or_operand(
+            parsed_query,
+            _FilterContext(
+                parsed_query, dialect, _declared_schema(schema_ddl, dialect), expand_executable_comments(raw_query)
+            ),
+        )
+        if unrestricted is not None:
+            issues.append(SQLIssue(
+                severity="CRITICAL",
+                issue_type=UNRESTRICTED_OR,
+                description=(
+                    f"An OR operand restricts no column to a value: {unrestricted.sql()}. "
+                    "It may be always true."
+                ),
+                recommendation="Restrict each OR operand to values, e.g. col = 'x' or col IN (1, 2)."
+            ))
 
         # A filter predicate that reads no data but could not be worked out
         # may be always true, so it is not admitted (GHSA-jvhg). Once is enough.
@@ -1206,8 +1791,8 @@ class SQLVerifier:
 
     @staticmethod
     def _child_expressions(node: exp.Expression) -> List[exp.Expression]:
-        """The node's child expressions. Older sqlglot (20.x, allowed by
-        pyproject) yields tuples holding the child; take the expression out."""
+        """The node's child expressions. Older sqlglot (20.x) yields tuples
+        holding the child; take the expression out."""
         children = []
         for child in node.iter_expressions():
             if isinstance(child, tuple):
@@ -1310,45 +1895,103 @@ class SQLVerifier:
         schema_ddl: str, 
         dialect: str
     ) -> List[SQLIssue]:
-        """Validate query against provided schema."""
-        issues = []
-        tables_in_schema: Dict[str, Set[str]] = {}
-        
+        """Validate query against provided schema. A declared schema is the
+        set of tables and columns the query may touch (GHSA-q5g6-6cw2-cjm3),
+        matched by every part of a name, with CTE names only in scope
+        (sql_schema_scope)."""
         try:
-            parsed_schema = sqlglot.parse(schema_ddl, read=dialect)
-            for expression in parsed_schema:
-                if isinstance(expression, exp.Create) and isinstance(expression.this, exp.Schema):
-                    table_name = expression.this.this.name.lower()
-                    columns = {
-                        col.this.name.lower() 
-                        for col in expression.this.expressions 
-                        if isinstance(col, exp.ColumnDef)
-                    }
-                    tables_in_schema[table_name] = columns
+            declared = declared_schema(schema_ddl, dialect)
         except Exception:
-            issues.append(SQLIssue(
+            return [SQLIssue(
                 severity="CRITICAL",
                 issue_type="schema_parse_error",
                 description="Could not parse DDL schema; schema verification is incomplete."
-            ))
-            return issues
-        
-        # Check table existence. A declared schema is the set of tables the query
-        # may touch, so a table outside it is an admission failure, not a warning
-        # (GHSA-q5g6-6cw2-cjm3). Names defined by the query itself (CTEs) are not
-        # tables of the database.
-        cte_names = {cte.alias_or_name.lower() for cte in parsed_query.find_all(exp.CTE)}
-        for table in parsed_query.find_all(exp.Table):
-            t_name = table.name.lower()
-            if t_name not in tables_in_schema and t_name not in cte_names:
-                issues.append(SQLIssue(
-                    severity="CRITICAL",
-                    issue_type="schema_table_missing",
-                    description=f"Table '{t_name}' not found in schema.",
-                    recommendation="Query only the tables in the declared schema, or add the table to it."
-                ))
-
+            )]
+        issues = [
+            SQLIssue(severity="CRITICAL", issue_type=kind, description=text, recommendation=advice)
+            for kind, text, advice in schema_scope_issues(parsed_query, declared, dialect)
+        ]
+        tables_in_schema = declared.by_name
         issues.extend(self._check_star_sensitive_columns(parsed_query, tables_in_schema))
+        issues.extend(self._check_whole_row_references(parsed_query, tables_in_schema, dialect))
+
+        return issues
+
+    def _check_whole_row_references(
+        self, parsed_query: exp.Expression, tables_in_schema: Dict[str, Set[str]], dialect: str = "postgres"
+    ) -> List[SQLIssue]:
+        """Reads of a table's sensitive columns that do not name them
+        (GHSA-xpfc):
+
+        - a table or its alias used as a column (``row_to_json(u)``, ``SELECT
+          u FROM users u``) is the whole row. Names are compared without
+          case, and a name that is also a column still counts: PostgreSQL
+          reads a quoted alias that differs from a column only in case as
+          the row;
+        - a name after a table or its alias that is not one of its columns:
+          in PostgreSQL ``u.row_to_json`` is ``row_to_json(u)``;
+        - a column list after a table's alias (``users AS t(a, b, c)``)
+          renames its columns;
+        - DuckDB's ``COLUMNS('pattern')``, and a column by position (DuckDB's
+          ``#3``, Snowflake's ``$3``).
+
+        - in Hive, Spark and Databricks, a quoted column name holding regular
+          expression characters, which a setting makes a pattern of column
+          names.
+
+        An alias used for several tables (one in a subquery) stands for each
+        of them, and the alias of a bracketed join, or of a subquery that
+        selects a star, for every table in it.
+        """
+        issues: List[SQLIssue] = []
+        alias_to_tables = _aliases_to_tables(parsed_query)
+
+        def exposes(t_names: Set[str], how: str) -> None:
+            for t_name in sorted(t_names):
+                for col in sorted(tables_in_schema.get(t_name, set()) & self.blocked_columns):
+                    issues.append(SQLIssue(
+                        severity="CRITICAL",
+                        issue_type="sensitive_column_access",
+                        description=f"{how} exposes sensitive column '{col}' of '{t_name}'.",
+                        recommendation="Select only the non-sensitive columns you need, by name."
+                    ))
+
+        for tbl in parsed_query.find_all(exp.Table):
+            alias = tbl.args.get("alias")
+            if alias is not None and alias.args.get("columns"):
+                exposes({tbl.name.lower()}, "A column list after the table's alias")
+
+        for column in parsed_query.find_all(exp.Column):
+            if isinstance(column.this, exp.Star):
+                continue
+            name = column.name.lower()
+            if column.table:
+                for t_name in sorted(alias_to_tables.get(column.table.lower(), set())):
+                    schema_cols = tables_in_schema.get(t_name)
+                    if schema_cols is not None and name not in schema_cols:
+                        exposes({t_name}, f"'{column.table}.{column.name}', which is not a column,")
+            elif name in alias_to_tables:
+                exposes(alias_to_tables[name], "A whole-row reference")
+
+        every_table = set().union(*alias_to_tables.values()) if alias_to_tables else set()
+        positional = tuple(_available_expression_types("Columns", "PositionalColumn"))
+        if positional and any(True for _ in parsed_query.find_all(*positional)):
+            exposes(every_table, "Selecting columns by pattern or position")
+        elif "Snowflake" in (_dialect_families(dialect) or set()) and any(
+            isinstance(_unparen(parameter.this), exp.Literal)
+            for parameter in parsed_query.find_all(exp.Parameter)
+        ):
+            exposes(every_table, "A column by position ($n)")
+        families = _dialect_families(dialect)
+        if families is None or "Hive" in families:
+            pattern_characters = set("*+?|()[]{}^$." + chr(92))
+            if any(
+                isinstance(column.this, exp.Identifier)
+                and column.this.quoted
+                and pattern_characters & set(column.name)
+                for column in parsed_query.find_all(exp.Column)
+            ):
+                exposes(every_table, "A quoted column name read as a pattern")
 
         return issues
 
@@ -1365,26 +2008,31 @@ class SQLVerifier:
         """
         issues: List[SQLIssue] = []
 
-        # alias (and bare name) -> real table name, for resolving qualified stars.
-        alias_to_table: Dict[str, str] = {}
-        for tbl in parsed_query.find_all(exp.Table):
-            real = tbl.name.lower()
-            alias_to_table[real] = real
-            if tbl.alias:
-                alias_to_table[tbl.alias.lower()] = real
+        # alias (and bare name) -> real table names, for resolving stars
+        # (GHSA-xpfc): see _aliases_to_tables.
+        alias_to_tables = _aliases_to_tables(parsed_query)
+        enclosing = enclosing_selects(parsed_query)
+        tables = list(parsed_query.find_all(exp.Table))
+        by_select: Dict[int, List[exp.Table]] = {}
+        for t in tables:
+            by_select.setdefault(id(enclosing[id(t)]), []).append(t)
+        covered_by: Dict[int, List[str]] = {}
 
         for star in parsed_query.find_all(exp.Star):
             parent = star.parent
             if isinstance(parent, exp.Column) and parent.table:
-                covered = [alias_to_table.get(parent.table.lower())]
+                covered = sorted(alias_to_tables.get(parent.table.lower(), set()))
             else:
-                select = _enclosing_select(star)
-                scope = select if select is not None else parsed_query
-                covered = [
-                    alias_to_table.get((t.alias or t.name).lower(), t.name.lower())
-                    for t in scope.find_all(exp.Table)
-                    if select is None or _enclosing_select(t) is select
-                ]
+                select = enclosing[id(star)]
+                # Each table of the SELECT, and every table its alias or name
+                # stands for anywhere in the query, as main read it.
+                if id(select) not in covered_by:
+                    covered_by[id(select)] = sorted({
+                        name
+                        for t in (tables if select is None else by_select.get(id(select), []))
+                        for name in {t.name.lower()} | alias_to_tables.get((t.alias or t.name).lower(), set())
+                    })
+                covered = covered_by[id(select)]
 
             for t_name in covered:
                 if not t_name:

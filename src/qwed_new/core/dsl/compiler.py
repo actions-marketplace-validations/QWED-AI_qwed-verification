@@ -6,6 +6,7 @@ Compiles validated AST from the parser into Z3 constraints or SymPy expressions.
 
 from typing import Dict, Any, Optional
 from dataclasses import dataclass
+from fractions import Fraction
 
 # Z3 imports (lazy to avoid import errors if Z3 not installed)
 try:
@@ -14,6 +15,7 @@ try:
         BoolVal, ForAll, Exists, is_bool,
     )
     from qwed_new.core import z3_exact
+    from qwed_new.core.z3_definedness import definitely_true
     Z3_AVAILABLE = True
 except ImportError:
     Z3_AVAILABLE = False
@@ -31,6 +33,12 @@ except ImportError:
 # (e.g. (EQ x (POW 9 (POW 9 9)))) expands a huge integer on the request thread.
 _MAX_POW_EXPONENT = 10_000
 _MAX_POW_EXPANSION_DIGITS = 100_000
+# A fractional power of a number makes SymPy look for an exact root of the
+# base, when it is built and again when it is compared: bounded by the base's
+# digits and the root's degree (a 1,000-digit base or a 20-digit degree takes
+# well under a second; a 4,000-digit base or a 300-digit degree does not end).
+_MAX_ROOT_BASE_DIGITS = 1_000
+_MAX_ROOT_DEGREE_DIGITS = 20
 
 
 def _check_pow_cost(base: Any, exponent: Any) -> None:
@@ -46,9 +54,76 @@ def _check_pow_cost(base: Any, exponent: Any) -> None:
             raise ValueError("POW demands unbounded exact-integer expansion")
 
 
+def _digits(number: int) -> int:
+    """The decimal digits of ``number``, found from its bits and one or two
+    comparisons, as str() refuses an integer of more than 4,300 digits."""
+    magnitude = abs(number)
+    digits = magnitude.bit_length() * 30103 // 100000 + 1
+    while digits > 1 and magnitude < 10 ** (digits - 1):
+        digits -= 1
+    return digits
+
+
+def _exact_size(value: Any) -> int:
+    """Digits of the exact numbers a numeric SymPy value is built from: a
+    Rational's own, or those of every Rational inside an algebraic number such
+    as 2**4999 * sqrt(2). An integer power expands about that many digits for
+    each unit of the exponent."""
+    rationals = [value] if isinstance(value, sympy.Rational) else value.atoms(sympy.Rational)
+    return sum(_digits(r.p) + _digits(r.q) for r in rationals)
+
+
+def _check_exact_pow_cost(base: Any, exponent: Any) -> None:
+    """Reject an exact power of two SymPy numbers beyond the same bounds.
+
+    SymPy expands such a power in full. A decimal is an exact Rational since
+    #636, not a Float of fixed precision, so (POW 0.5 10000000000) would build
+    a denominator of three billion digits; an integer base had no bound here
+    at all. SymPy expands the whole part of the exponent, so that is what is
+    bounded, and (POW 2 0.99999) stays an exact power; a fractional part asks
+    for an exact root, bounded by the base's digits and the root's degree.
+    An algebraic base, such as the sqrt(2) of (POW (POW 2.0 0.5) 9999), is
+    bounded by the digits of the numbers it is built from, since SymPy
+    distributes the power over them; so is the numeric part of a product
+    with a symbol, such as the 1/2 of x/2. A symbol's own power stays
+    symbolic and is not bounded.
+    """
+    if not isinstance(exponent, sympy.Rational):
+        return
+    if not getattr(base, "is_number", False):
+        # SymPy distributes a power over a product and evaluates its numeric
+        # factors, so (x/2)**10000000000 builds 2**10000000000: bound the
+        # numeric part of the base; a symbol alone stays symbolic.
+        numeric = [factor for factor in sympy.Mul.make_args(base) if getattr(factor, "is_number", False)]
+        if not numeric:
+            return
+        base = sympy.Mul(*numeric)
+    if isinstance(base, sympy.Pow) and isinstance(base.base, sympy.Rational) and base.base > 0             and isinstance(base.exp, sympy.Rational):
+        # SymPy combines (b**e1)**e2 into b**(e1*e2) for a positive b, so
+        # (POW (POW 2 0.0001) 20000) is 2**2: bound the combined power.
+        base, exponent = base.base, base.exp * exponent
+    if base in (0, 1, -1):
+        return
+    whole = abs(exponent.p) // exponent.q
+    if whole > _MAX_POW_EXPONENT:
+        raise ValueError(
+            f"POW exponent exceeds the maximum magnitude of {_MAX_POW_EXPONENT}"
+        )
+    digits = _exact_size(base)
+    if digits * whole > _MAX_POW_EXPANSION_DIGITS:
+        raise ValueError("POW demands unbounded exact expansion")
+    if exponent.q != 1 and (digits > _MAX_ROOT_BASE_DIGITS or _digits(exponent.q) > _MAX_ROOT_DEGREE_DIGITS):
+        raise ValueError("POW asks for an exact root of a number too large to compute")
+
+
 def _is_quoted_literal(token: str) -> bool:
     """True if a token is a quoted string literal (parser keeps the quotes)."""
     return len(token) >= 2 and token[0] in ("'", '"') and token[-1] == token[0]
+
+
+def _is_declaration(node: Any) -> bool:
+    """True for a ``(VAR name sort)`` statement."""
+    return isinstance(node, list) and len(node) > 0 and isinstance(node[0], str) and node[0].upper() == 'VAR'
 
 
 def _as_bool(value: Any, role: str) -> Any:
@@ -90,7 +165,7 @@ def _check_comparison_sorts(operator: str, left: Any, right: Any) -> tuple:
             kind = "a Boolean literal" if literal else "a Boolean value"
             raise ValueError(
                 f"{operator} compares {kind} with a non-Boolean value: "
-                f"{left} vs {right}. Declare Boolean variables with (VAR name Bool)."
+                f"{left} vs {right}. Declare Boolean variables as Bool in the variables list."
             )
     elif left_bool or right_bool:
         raise ValueError(
@@ -139,8 +214,31 @@ class Z3Compiler:
             raise ImportError("Z3 is not installed. Run: pip install z3-solver")
     
     def compile(
-        self, 
-        ast: Any, 
+        self,
+        ast: Any,
+        var_declarations: Optional[Dict[str, Dict[str, str]]] = None
+    ) -> CompileResult:
+        """Compile AST to the Z3 condition under which it is true with every
+        term in it defined, so a claim about (DIV x 0) or (POW 0 -1) is never
+        satisfied or proved (see z3_definedness)."""
+        result = self._compile(ast, var_declarations)
+        if result.success and result.compiled is not None:
+            try:
+                result.compiled = definitely_true(result.compiled)
+            except ValueError as e:
+                return CompileResult(success=False, error=f"Z3 compilation error: {e}")
+            except Exception as e:
+                # A formula nested so deeply that the rewrite runs out of
+                # Python's recursion limit, for one: refused, never raised.
+                return CompileResult(
+                    success=False,
+                    error=f"Z3 compilation error: the formula could not be rewritten ({type(e).__name__})",
+                )
+        return result
+
+    def _compile(
+        self,
+        ast: Any,
         var_declarations: Optional[Dict[str, Dict[str, str]]] = None
     ) -> CompileResult:
         """
@@ -156,45 +254,48 @@ class Z3Compiler:
         try:
             # Create Z3 variables from declarations
             z3_vars: Dict[str, Any] = {}
-            
-            # Process VAR declarations from AST if present
-            if isinstance(ast, list) and len(ast) > 0:
-                # Check if this is a list of expressions (multiple statements)
-                if isinstance(ast[0], list):
-                    # Process each statement, collect VAR declarations
-                    constraints = []
-                    for stmt in ast:
-                        if isinstance(stmt, list) and len(stmt) > 0:
-                            if isinstance(stmt[0], str) and stmt[0].upper() == 'VAR':
-                                # Variable declaration
-                                var_name = stmt[1]
-                                var_type = stmt[2]
-                                z3_vars[var_name] = self._create_z3_var(var_name, var_type)
-                            else:
-                                # Constraint - compile and add
-                                constraints.append(self._compile_expr(stmt, z3_vars))
-                    
-                    if len(constraints) == 0:
-                        return CompileResult(success=True, compiled=None, variables=z3_vars)
-                    elif len(constraints) == 1:
-                        return CompileResult(success=True, compiled=constraints[0], variables=z3_vars)
-                    else:
-                        return CompileResult(success=True, compiled=And(*constraints), variables=z3_vars)
-            
+
+            # A list of statements: (VAR name sort) declarations and constraints
+            if isinstance(ast, list) and len(ast) > 0 and isinstance(ast[0], list):
+                return self._compile_statements(ast, z3_vars)
+
             # Also use provided var_declarations
-            if var_declarations:
-                for name, spec in var_declarations.items():
-                    if name not in z3_vars:
-                        z3_vars[name] = self._create_z3_var(name, spec.get('type', 'Int'))
-            
+            for name, spec in (var_declarations or {}).items():
+                z3_vars[name] = self._create_z3_var(name, spec.get('type', 'Int'))
+
+            if _is_declaration(ast):
+                # A program that only declares a variable states no constraint.
+                self._declare(ast, z3_vars)
+                return CompileResult(success=True, compiled=None, variables=z3_vars)
+
             # Compile the expression
             constraint = self._compile_expr(ast, z3_vars)
-            
+
             return CompileResult(success=True, compiled=constraint, variables=z3_vars)
-            
+
         except Exception as e:
             return CompileResult(success=False, error=f"Z3 compilation error: {str(e)}")
-    
+
+    def _compile_statements(self, statements: list, z3_vars: Dict[str, Any]) -> CompileResult:
+        """Compile a program of several statements in order: each
+        ``(VAR name sort)`` declares a variable, every other statement is a
+        constraint, and the constraints are joined with And."""
+        constraints = []
+        for stmt in statements:
+            if _is_declaration(stmt):
+                self._declare(stmt, z3_vars)
+            elif isinstance(stmt, list) and len(stmt) > 0:
+                constraints.append(self._compile_expr(stmt, z3_vars))
+        if not constraints:
+            return CompileResult(success=True, compiled=None, variables=z3_vars)
+        compiled = constraints[0] if len(constraints) == 1 else And(*constraints)
+        return CompileResult(success=True, compiled=compiled, variables=z3_vars)
+
+    def _declare(self, declaration: list, z3_vars: Dict[str, Any]) -> None:
+        """Create the variable a ``(VAR name sort)`` statement declares."""
+        var_name, var_type = declaration[1], declaration[2]
+        z3_vars[var_name] = self._create_z3_var(var_name, var_type)
+
     def _create_z3_var(self, name: str, var_type: str) -> Any:
         """Create a Z3 variable of the specified type."""
         type_upper = var_type.upper() if isinstance(var_type, str) else 'INT'
@@ -216,9 +317,10 @@ class Z3Compiler:
         # Atoms
         if isinstance(node, bool):
             return node
-        if isinstance(node, (int, float)):
+        if isinstance(node, (int, float, Fraction)):
             # A decimal literal is the exact value written (0.1 is 1/10), not
             # its binary float, so Python never adds two of them (GHSA-w73j).
+            # The parser reads it from its text as a Fraction (#636).
             return z3_exact.literal(node)
         if isinstance(node, str):
             # A quoted string literal is not a variable name. The parser keeps
@@ -248,6 +350,14 @@ class Z3Compiler:
         # not be compiled as a free variable reference.
         if operator in ('FORALL', 'EXISTS'):
             return self._compile_quantifier(operator, args, z3_vars)
+        if operator == 'VAR':
+            # A declaration has no value. Inside an expression it compiled to
+            # None (so (NEQ (VAR x Real) 0) was true) and gave x a sort only
+            # from that point on (#692).
+            raise ValueError(
+                "(VAR name sort) declares a variable and has no value; declare it in the "
+                "variables list, not inside an expression"
+            )
 
         # Compile arguments recursively
         compiled_args = [self._compile_expr(arg, z3_vars) for arg in args]
@@ -304,12 +414,6 @@ class Z3Compiler:
             return z3_exact.power(compiled_args[0], compiled_args[1], int_context=True)
         elif operator == 'MOD':
             return z3_exact.modulo(compiled_args[0], compiled_args[1])
-        elif operator == 'VAR':
-            # Variable declaration - create the variable
-            var_name = args[0]
-            var_type = args[1]
-            z3_vars[var_name] = self._create_z3_var(var_name, var_type)
-            return None  # VAR doesn't produce a constraint
         else:
             raise ValueError(f"Unknown operator: {operator}")
 
@@ -376,6 +480,9 @@ class SymPyCompiler:
         Recursively compile AST node to SymPy expression.
         """
         # Atoms
+        if isinstance(node, Fraction):
+            # A decimal literal, exact as the parser read it (#636).
+            return sympy.Rational(node.numerator, node.denominator)
         if isinstance(node, (int, float)):
             return sympy.Number(node)
         if isinstance(node, bool):
@@ -412,6 +519,7 @@ class SymPyCompiler:
         elif operator == 'DIV':
             return compiled_args[0] / compiled_args[1]
         elif operator == 'POW':
+            _check_exact_pow_cost(compiled_args[0], compiled_args[1])
             return compiled_args[0] ** compiled_args[1]
         elif operator == 'MOD':
             return sympy.Mod(compiled_args[0], compiled_args[1])

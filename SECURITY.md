@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 10.0.x (latest release) | :white_check_mark: |
-| < 10.0  | :x: |
+| 16.0.x (latest release) | :white_check_mark: |
+| < 16.0  | :x: |
 
 Security fixes are released for the latest version only.
 
@@ -61,6 +61,56 @@ We thank the following people, credited in the published advisories, for respons
 Thanks also to **Sebastian Höpfl** ([@Sebastion](https://github.com/Sebastion), [Andesyte OSS](https://github.com/andesyteoss)), who wrote the original `safe_parse_expr` wrapper, the first fail-closed expression parser in QWED ([#200](https://github.com/QWED-AI/qwed-verification/pull/200), released in 5.1.2 and hardened in 7.2.0 by [#344](https://github.com/QWED-AI/qwed-verification/pull/344)).
 
 The full list of published advisories, with affected and fixed versions, is on the [Security tab](https://github.com/QWED-AI/qwed-verification/security/advisories).
+
+## Verifying the server image
+
+From 15.0.0, each `qwedai/qwed-verification` image is signed
+when it is pushed, with a short-lived certificate that names the workflow that
+built it and the ref it ran on. No signing key is stored anywhere. Check a
+release's image with [cosign](https://docs.sigstore.dev/cosign/):
+
+```bash
+VERSION=16.0.0   # the release you mean to run
+cosign verify "docker.io/qwedai/qwed-verification:$VERSION" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/QWED-AI/qwed-verification/.github/workflows/docker-publish.yml@refs/tags/v$VERSION" \
+  --certificate-github-workflow-trigger release
+```
+
+Each of the three options decides something:
+
+- **The identity is exact, and names the version.** It is the workflow that
+  built the image and the tag it ran on. With a pattern that fits any
+  version, an older signed image put behind a newer tag would verify.
+- **The trigger is `release`.** The workflow can also be run by hand on a
+  tag; such a run has not passed the release's eval gate, and it does not
+  sign what it builds.
+- **The issuer is GitHub's**, so the certificate was issued to a GitHub
+  Actions run.
+
+It prints the digest it verified. Run, or pin, the image by that digest
+(`...qwed-verification:<version>@sha256:<digest>`): a tag can be moved, a
+digest cannot. An image whose signature does not verify with these options
+was not built by this repository's release workflow for that version.
+
+- **Other tags.** What an image's signature says depends on the run that
+  built it:
+
+  | Run | Tags it pushes | Identity ends in | Trigger |
+  |---|---|---|---|
+  | A published release | the version, `latest`, `sha-<commit>` | `@refs/tags/v<version>` | `release` |
+  | A push to `main` | `latest`, `sha-<commit>` | `@refs/heads/main` | `push` |
+  | A manual run on `main` | `latest`, `sha-<commit>` | `@refs/heads/main` | `workflow_dispatch` |
+  | A manual run on a tag | `manual-sha-<commit>` only | not signed | |
+
+  So `latest` is whichever of a release and `main` was built last. To run a
+  release, name its version and check it as above.
+- **The SBOM** is attached to the image as a signed attestation:
+  `cosign verify-attestation --type spdxjson` with the same three
+  `--certificate` options.
+- **The build provenance:**
+  `gh attestation verify oci://docker.io/qwedai/qwed-verification:<version> --repo QWED-AI/qwed-verification`.
+- Images of 14.0.0 and earlier are not signed.
 
 ## Security Issue vs. Bug
 

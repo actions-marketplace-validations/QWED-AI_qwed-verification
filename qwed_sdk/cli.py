@@ -47,6 +47,17 @@ from qwed_sdk.cli_model import (
     require_provider_model as _require_provider_model,
     saved_provider as _saved_provider,
 )
+from qwed_sdk.cli_logic_proof import (
+    LOGIC_CLAIM_INVALID_DSL,
+    LOGIC_CLAIM_VALID_DSL,
+    LOGIC_LABEL_INVALID,
+    LOGIC_LABEL_UNSAT,
+    LOGIC_LABEL_VALID,
+    logic_claim_follows,
+    logic_claim_refuted,
+    logic_proof_detail,
+    prove_logic_claim,
+)
 from qwed_sdk.init_owner import resolve_owner, signup_failure
 
 logger = logging.getLogger(__name__)
@@ -74,7 +85,6 @@ REMOTE_SERVER_SCHEME = "https"
 MATH_LABEL_VALID = "2+2=4"
 MATH_LABEL_INVALID = "2+2=5"
 MATH_LABEL_LARGE = "997*998*999"
-LOGIC_LABEL_UNSAT = "x>5 AND x<3"
 # A failed self-check is not a verdict: never print BLOCKED for it (#438).
 CHECK_FAILED_LABEL = "FAILED"
 
@@ -1394,7 +1404,7 @@ def init(
         click.echo(f"QWED core not found: {type(exc).__name__}", err=True)
         sys.exit(1)
     except RuntimeError as exc:
-        # e.g. qwed_new.config.Settings requires API_KEY_SECRET at import.
+        # A setting the core refuses to load without.
         # Fail closed with guidance, not a traceback (Sentry on #375).
         click.echo(f"QWED core misconfigured: {exc}", err=True)
         sys.exit(1)
@@ -1895,6 +1905,55 @@ def _code_verifier_is_verified_unsafe(payload) -> bool:
     )
 
 
+def _run_logic_engine_cases(run_case, add_engine_error_cases) -> None:
+    """The Logic group: a contradiction, then two proofs (#660).
+
+    Each engine is built on its own, so one that cannot be built errors only
+    its own lines and the group still lists all three.
+    """
+    try:
+        from qwed_new.core.diagnostics import DiagnosticStatus
+        from qwed_new.core.logic_verifier import LogicVerifier
+
+        logic_engine = LogicVerifier()
+    except Exception as exc:
+        add_engine_error_cases("Logic", [LOGIC_LABEL_UNSAT], exc)
+    else:
+        run_case(
+            "Logic",
+            LOGIC_LABEL_UNSAT,
+            _verdict_label("UNVERIFIABLE", "DENY", "contradiction"),
+            lambda: logic_engine.verify_logic({"x": "Int"}, ["x > 5", "x < 3"]),
+            lambda payload: payload.status == DiagnosticStatus.UNVERIFIABLE,
+            lambda payload: f"status={payload.status.value}",
+        )
+
+    try:
+        from qwed_new.core.dsl_logic_verifier import DSLLogicVerifier
+
+        dsl_logic_engine = DSLLogicVerifier()
+    except Exception as exc:
+        add_engine_error_cases("Logic", [LOGIC_LABEL_VALID, LOGIC_LABEL_INVALID], exc)
+        return
+
+    run_case(
+        "Logic",
+        LOGIC_LABEL_VALID,
+        _verdict_label("VERIFIED", "ADMIT"),
+        lambda: prove_logic_claim(dsl_logic_engine, LOGIC_CLAIM_VALID_DSL),
+        logic_claim_follows,
+        logic_proof_detail,
+    )
+    run_case(
+        "Logic",
+        LOGIC_LABEL_INVALID,
+        _verdict_label("VERIFIED", "DENY", "false"),
+        lambda: prove_logic_claim(dsl_logic_engine, LOGIC_CLAIM_INVALID_DSL),
+        logic_claim_refuted,
+        logic_proof_detail,
+    )
+
+
 def _run_full_engine_tests() -> List[dict]:
     results: List[dict] = []
 
@@ -1964,47 +2023,7 @@ def _run_full_engine_tests() -> List[dict]:
             lambda payload: f"status={payload.get('status')}",
         )
 
-    try:
-        from qwed_new.core.logic_verifier import LogicVerifier
-
-        logic_engine = LogicVerifier()
-    except Exception as exc:
-        logic_engine = None
-        add_engine_error_cases("Logic", [LOGIC_LABEL_UNSAT, "x>3 AND x<10", "approval=1 AND approval=0"], exc)
-
-    if logic_engine is not None:
-        from qwed_new.core.diagnostics import DiagnosticStatus
-
-        def _logic_is_unverifiable(p):
-            return p.status == DiagnosticStatus.UNVERIFIABLE
-
-        def _logic_is_proved(p):
-            return p.status == DiagnosticStatus.VERIFIED
-
-        run_case(
-            "Logic",
-            LOGIC_LABEL_UNSAT,
-            _verdict_label("UNVERIFIABLE", "DENY", "contradiction"),
-            lambda: logic_engine.verify_logic({"x": "Int"}, ["x > 5", "x < 3"]),
-            _logic_is_unverifiable,
-            lambda payload: f"status={payload.status.value}",
-        )
-        run_case(
-            "Logic",
-            "x>3 AND x<10",
-            _verdict_label("VERIFIED", "ADMIT", "x=4"),
-            lambda: logic_engine.verify_logic({"x": "Int"}, ["x > 3", "x < 10", "x == 4"]),
-            _logic_is_proved,
-            lambda payload: f"model={payload.developer_fields.get('model', payload)}",
-        )
-        run_case(
-            "Logic",
-            "approval=1 AND approval=0",
-            _verdict_label("UNVERIFIABLE", "DENY", "contradiction"),
-            lambda: logic_engine.verify_logic({"approval": "Int"}, ["approval == 1", "approval == 0"]),
-            _logic_is_unverifiable,
-            lambda payload: f"status={payload.status.value}",
-        )
+    _run_logic_engine_cases(run_case, add_engine_error_cases)
 
     try:
         from qwed_new.core.sql_verifier import SQLVerifier
@@ -2242,9 +2261,7 @@ def interactive(provider: Optional[str], model: Optional[str]):
     Example:
         qwed interactive
         > What is 2+2?
-        VERIFIED -> 4
-        > derivative of x^2
-        VERIFIED -> 2*x
+        NOT VERIFIED -> 4 (the model's own expression, not checked)
     """
     if HAS_COLOR:
         click.echo(f"\n{QWED.BRAND}QWED Interactive Mode{QWED.RESET}")
@@ -2431,8 +2448,18 @@ def _context_attestation_options(command):
              "--no-require-attestation checks the schema or proof_ref alone.",
     )(command)
     command = click.option(
+        "--issuer", default=None,
+        help="The issuer the attestation must name: the server's QWED_ISSUER_DID where it sets one. "
+             "Default: did:qwed:node:local.",
+    )(command)
+    command = click.option(
         "--server", default=None,
-        help="QWED server URL whose keys (/.well-known/jwks.json) verify the attestation.",
+        help="QWED server URL whose keys (/.well-known/jwks.json) verify the attestation. "
+             "https, or http on this machine: keys are not fetched over plain http from another.",
+    )(command)
+    command = click.option(
+        "--at", "at", default=None, callback=_parse_at,
+        help="Check the attestation at this time (the record's), not now: Unix seconds or ISO 8601 with offset.",
     )(command)
     return click.option(
         "--jwks-file", default=None, type=click.Path(exists=True, dir_okay=False),
@@ -2440,15 +2467,41 @@ def _context_attestation_options(command):
     )(command)
 
 
-def _context_attestation_refusal(document: Any, jwks_file: Optional[str], server: Optional[str]) -> Optional[str]:
+def _parse_at(_ctx, _param, value: Optional[str]) -> Any:
+    from qwed_sdk.attestation import TIME_FORMAT_HELP, parse_time
+
+    try:
+        return None if value is None else parse_time(value)
+    except ValueError:
+        raise click.BadParameter(TIME_FORMAT_HELP) from None
+
+
+def _names_a_host(server: str) -> bool:
+    """Whether ``server`` can be read as a URL with a host."""
+    import httpx
+
+    try:
+        return bool(httpx.URL(server).host)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return False
+
+
+def _context_attestation_refusal(
+    document: Any, jwks_file: Optional[str], server: Optional[str], issuer: Optional[str] = None,
+    at: Any = None,
+) -> Optional[str]:
     """Why ``document``'s attestation is refused, or None if it verifies
-    with the keys given and signs this document (spec v1.1 section 4)."""
+    with the keys given, names ``issuer`` (the default one when None) and
+    signs this document (spec v1.1 section 4), now or, given ``at``, at that
+    time (#578)."""
     import httpx
 
     from qwed_sdk.attestation import (
         AttestationError,
+        DEFAULT_ISSUER,
         JWKS_PATH,
         document_attestation,
+        key_fetch_refusal,
         verify_document_attestation,
     )
 
@@ -2457,6 +2510,12 @@ def _context_attestation_refusal(document: Any, jwks_file: Optional[str], server
     if not jwks_file and not server:
         # The document is signed, but nothing here can check whose key.
         return "attestation_keys_required"
+    if not jwks_file and _names_a_host(server) and key_fetch_refusal(server) is not None:
+        # Keys over plain http from another machine are whoever's controls
+        # the connection (#735). Nothing is requested: use https, or keys
+        # you hold (--jwks-file). (A URL that cannot be read is reported
+        # below, as keys that cannot be fetched.)
+        return "attestation_keys_insecure"
     try:
         if jwks_file:
             with open(jwks_file, encoding="utf-8") as handle:
@@ -2471,7 +2530,7 @@ def _context_attestation_refusal(document: Any, jwks_file: Optional[str], server
     except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL, RecursionError):
         return "attestation_keys_unavailable"
     try:
-        verify_document_attestation(document, jwks)
+        verify_document_attestation(document, jwks, issuer=DEFAULT_ISSUER if issuer is None else issuer, at=at)
     except AttestationError:
         return "attestation_invalid"
     return None
@@ -2499,7 +2558,10 @@ def _load_context_document(path: str, failure: Dict[str, Any]) -> Any:
 @context.command(name="validate")
 @click.argument("path", type=click.Path(exists=True, dir_okay=False))
 @_context_attestation_options
-def context_validate(path: str, jwks_file: Optional[str], server: Optional[str], require_attestation: bool):
+def context_validate(
+    path: str, jwks_file: Optional[str], server: Optional[str], issuer: Optional[str], require_attestation: bool,
+    at: Any,
+):
     """Validate a Verification Context document.
 
     By default its attestation must verify, with the keys of --jwks-file or
@@ -2512,7 +2574,7 @@ def context_validate(path: str, jwks_file: Optional[str], server: Optional[str],
 
     _check_key_options(jwks_file, server)
     document = _load_context_document(path, {"valid": False})
-    if require_attestation and (refusal := _context_attestation_refusal(document, jwks_file, server)):
+    if require_attestation and (refusal := _context_attestation_refusal(document, jwks_file, server, issuer, at)):
         click.echo(json.dumps({"valid": False, "error": refusal}, indent=2))
         raise SystemExit(1)
     try:
@@ -2526,7 +2588,10 @@ def context_validate(path: str, jwks_file: Optional[str], server: Optional[str],
 @context.command(name="resolve")
 @click.argument("path", type=click.Path(exists=True, dir_okay=False))
 @_context_attestation_options
-def context_resolve(path: str, jwks_file: Optional[str], server: Optional[str], require_attestation: bool):
+def context_resolve(
+    path: str, jwks_file: Optional[str], server: Optional[str], issuer: Optional[str], require_attestation: bool,
+    at: Any,
+):
     """Resolve the proof_ref commitment for a Verification Context document.
 
     A proof_ref is a commitment anyone can compute; by default the
@@ -2536,7 +2601,7 @@ def context_resolve(path: str, jwks_file: Optional[str], server: Optional[str], 
 
     _check_key_options(jwks_file, server)
     document = _load_context_document(path, {"resolved": False})
-    if require_attestation and (refusal := _context_attestation_refusal(document, jwks_file, server)):
+    if require_attestation and (refusal := _context_attestation_refusal(document, jwks_file, server, issuer, at)):
         click.echo(json.dumps({"resolved": False, "error": refusal}, indent=2))
         raise SystemExit(1)
     click.echo(json.dumps({"resolved": resolve_document_proof_ref(document)}, indent=2))
@@ -2604,6 +2669,11 @@ def context_from_diagnostic(
         click.echo(json.dumps({"valid": False, "error": "internal_error"}, indent=2))
         raise SystemExit(1) from None
     click.echo(json.dumps(document.to_dict(), indent=2))
+
+
+from qwed_sdk.cli_audit import audit as _audit  # noqa: E402  (#578)
+
+cli.add_command(_audit)
 
 
 if __name__ == '__main__':

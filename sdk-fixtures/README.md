@@ -22,6 +22,57 @@ fails if the server's answers to the deterministic requests drift from them.
 The natural-language, logic and fact answers depend on the configured LLM
 provider, so the Python test checks only their envelope rules.
 
+## The canonical encoding (`encoding/canonical-json.json`, #773)
+
+Not a response, so in its own directory: vectors for the canonical JSON encoding of spec v1.0 section 3.3 (RFC 8785),
+the one an engine's `proof_ref` names as `qwed.proof_encoding`
+`"canonical-json-1"`. The server's tests
+(`tests/test_issue_773_canonical_vectors.py`), the TypeScript SDK's
+(`sdk-ts/tests/canonical.test.ts`), the Go SDK's
+(`sdk-go/canonical_test.go`) and the Rust SDK's (`sdk-rust/tests/canonical.rs`)
+read the same file.
+
+- A vector's JSON text is `json`, or `json_parts` built from it: each
+  `[text, times]` repeated and joined. A run of 40 or more letters or digits in
+  the file reads as a key to secret scanners, so long numbers are written that
+  way.
+- `encodes`: JSON text (`json`), its canonical encoding (`canonical`) and the
+  SHA-256 of that (`proof_ref`). Each expected encoding is written by hand
+  from the spec and RFC 8785 (`source` says which), not produced by an
+  encoder: implementations that agree with each other but not with the spec
+  fail. `canonical_reads_back` is false where the canonical text, read again,
+  is refused (below).
+- `refuses`: JSON text that must be refused, never encoded another way, and
+  why: `not_json`, `non_finite`, `inexact_integer`, `lone_surrogate`,
+  `duplicate_key`.
+
+What the vectors fix, beyond the spec's own examples:
+
+- **Numbers.** `1` and `1.0` encode alike, `-0` is `0`, and exponents start
+  below `1e-6` and from `1e21`. A number of any length is the double nearest
+  it, rounded once, half to even: 1 + 2^-53 is `1`, and the same followed 900
+  digits later by a `1` is `1.0000000000000002`; `0.` + 99,999 zeros +
+  `1e100000` is `1`; the 768-digit midpoint (2^54 - 1) x 2^-1075 rounds to
+  even, so no implementation may drop its last digit. Of two shortest forms
+  equally close to a double, the even one is written:
+  `1000000000000000.25` is `1000000000000000.2`. A number written without a fraction or
+  exponent is an integer and must be exact (`9007199254740993` is refused);
+  with either it is rounded to the nearest double, as in every language
+  (`9007199254740993.0` is `9007199254740992`).
+- **Canonical text is not always input.** The canonical encoding of 2^64 is
+  `18446744073709552000`, which, read back, is an integer no double holds
+  exactly. Hash stored canonical text as it is.
+- **Strings.** No Unicode normalization (NFC and NFD encode apart); only
+  characters below U+0020, `"` and `\` are escaped; lone surrogates are
+  refused.
+- **Objects.** Keys sort by UTF-16 code units, not code points; an explicit
+  `null` differs from an omitted key; a key named twice, even once
+  unescaped, is refused (RFC 8785 reads I-JSON); keys such as `__proto__`
+  are keys like any other.
+
+Regenerate nothing: edit the file by hand, from the spec, and the tests
+check each `proof_ref` against its `canonical`.
+
 Every `VERIFIED` answer carries `attestation`, its signed token (an ES256
 JWT, #319). Here it is a placeholder string, not a token: the fixtures pin
 where the field is and that it is a string, and a real JWT in the repository

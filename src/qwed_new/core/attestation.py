@@ -11,19 +11,22 @@ Security contract (Issue #188):
 - Key lifecycle events are auditable via structured log entries.
 """
 
+import base64
 import hashlib
+import json
+import logging
+import math
 import os
 import re
-import json
-import base64
-import logging
 import stat
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, List, Tuple
 from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
+
+from qwed_new import __version__ as QWED_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +34,9 @@ logger = logging.getLogger(__name__)
 try:
     import jwt
     from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.backends import default_backend
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.backends import default_backend
     HAS_CRYPTO = True
 except ImportError:
     HAS_CRYPTO = False
@@ -72,6 +75,21 @@ _MIN_TTL_SECONDS = 60
 _MAX_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
+# The issuer every token names (``iss``), and the first part of its key ID
+# (#734). Each deployment sets its own, so a consumer of two deployments can
+# tell from a token which one issued it; the default is the same everywhere.
+ISSUER_DID_ENV = "QWED_ISSUER_DID"
+DEFAULT_ISSUER_DID = "did:qwed:node:local"
+# A DID as DID Core writes one: "did:", a method name, and an identifier of
+# parts joined by ":", the last not empty, each of letters, digits, ".", "-",
+# "_" and percent escapes of two hex digits. No "#", "?" or "/": the key ID
+# is the DID, "#" and the key's name, and a DID with one of those would name
+# something else. ASCII only, so no look-alike of another deployment's DID.
+_DID_CHARACTER = r"(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})"
+_ISSUER_DID = re.compile(rf"did:[a-z0-9]+:(?:{_DID_CHARACTER}*:)*{_DID_CHARACTER}+")
+_MAX_ISSUER_DID_CHARS = 200
+
+
 class AttestationConfigError(RuntimeError):
     """The server's attestation settings cannot be used."""
 
@@ -82,6 +100,25 @@ class SigningKeyError(AttestationConfigError):
     Its message never includes key material: it can reach a log line and a
     BLOCKED result's developer fields.
     """
+
+
+def configured_issuer_did() -> str:
+    """The issuer from ``QWED_ISSUER_DID``: ``did:qwed:node:local`` when
+    unset, otherwise a DID of at most 200 characters.
+
+    Anything else raises AttestationConfigError rather than falling back to
+    the default: tokens issued under a name the operator did not set would
+    be refused by every consumer that checks the one they did.
+    """
+    raw = os.environ.get(ISSUER_DID_ENV, "")
+    if not raw.strip():
+        return DEFAULT_ISSUER_DID
+    if len(raw) > _MAX_ISSUER_DID_CHARS or _ISSUER_DID.fullmatch(raw) is None:
+        raise AttestationConfigError(
+            f"{ISSUER_DID_ENV} must be a DID (did:<method>:<identifier>) of at most "
+            f"{_MAX_ISSUER_DID_CHARS} characters, with no '#', '?', '/' or whitespace"
+        )
+    return raw
 
 
 def configured_ttl_seconds() -> int:
@@ -346,12 +383,40 @@ class IssuerKeyPair:
         return {**_jwk_coordinates(self._public_key), "kid": self.key_id}
 
 
-# A DiagnosticResult proof_ref, the only proof_hash form that is signed (#320).
-_PROOF_HASH = re.compile(r"sha256:[0-9a-f]{64}")
+# A DiagnosticResult proof_ref, the only proof_hash form that is signed
+# (#320): a hash reference with the tag of the formats this service signs
+# (attestation_formats, #736). Set below, once the formats are imported.
 
 # The admission decisions a token can sign as qwed.admission (#321), the
 # values of diagnostics.AdmissionDecision.
 ADMISSION_CLAIMS = frozenset({"ADMIT", "BLOCKED"})
+
+
+def _valid_now_or_at(claims: Dict[str, Any], at: Any) -> bool:
+    """True without ``at`` (PyJWT checked expiry and nbf now); else ``_valid_at``."""
+    return at is None or _valid_at(claims, at)
+
+
+def _valid_at(claims: Dict[str, Any], at: Any) -> bool:
+    """Whether verified ``claims`` were valid at ``at`` (Unix seconds), a
+    time not after now: issued by then, valid by then (nbf, where there is
+    one), not yet expired then (#578)."""
+    if not _is_seconds(at) or at > time.time():
+        return False
+    issued, expires, not_before = claims.get("iat"), claims.get("exp"), claims.get("nbf")
+    if not _is_seconds(issued) or not _is_seconds(expires):
+        return False
+    if not_before is not None and (not _is_seconds(not_before) or not_before > at):
+        return False
+    return issued <= at < expires
+
+
+def _is_seconds(value: Any) -> bool:
+    """An int, or a finite float: math.isfinite would raise OverflowError
+    for an int too large for a float."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _is_proof_hash(value: Any) -> bool:
@@ -368,10 +433,56 @@ def is_admission_claim(value: Any) -> bool:
 
 
 # The header typ of a verdict's token, and of a token that signs a
-# Verification Context document (#319).
-TOKEN_TYPE = "qwed-attestation+jwt"
-CONTEXT_TOKEN_TYPE = "qwed-context+jwt"
+# Verification Context document (#319). Each, with a qwed.version, names a
+# format, and a format names its one algorithm (attestation_formats, #736).
+from qwed_new.core.attestation_formats import (  # noqa: E402
+    CHECKPOINT_TOKEN_TYPE,
+    CHECKPOINT_V1_0,
+    CONTEXT_TOKEN_TYPE,
+    CONTEXT_V1_1,
+    PROOF_ENCODING,
+    TOKEN_TYPE,
+    VERDICT_V1_0,
+    VERDICT_V1_1,
+    UnknownAttestationFormat,
+    algorithms_of,
+    format_of,
+    hash_reference_pattern,
+    is_audience,
+    verifier_version_of,
+)
+
+_PROOF_HASH = hash_reference_pattern(VERDICT_V1_0, VERDICT_V1_1, CONTEXT_V1_1)
+# An audit entry's hash, as audit_logger writes it: SHA-256 in lowercase hex.
+_ENTRY_HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CONTEXT_VERDICTS = frozenset({"VERIFIED", "UNVERIFIABLE", "BLOCKED"})
+
+
+def _is_of_a_known_format(header: Dict[str, Any], claims: Dict[str, Any], token_type: str) -> bool:
+    """Whether a verified token is of type ``token_type`` (its header's typ),
+    its typ and ``qwed.version`` name a format this release knows, and its
+    header's algorithm is that format's one (#319, #736)."""
+    if header.get("typ") != token_type:
+        return False
+    qwed_claims = claims.get("qwed")
+    version = qwed_claims.get("version") if isinstance(qwed_claims, dict) else None
+    try:
+        token_format = format_of(token_type, version)
+    except UnknownAttestationFormat:
+        return False
+    # A verdict's 1.1 token says which QWED version decided it, and an
+    # audience it names is a well-formed one (#734).
+    if token_format is VERDICT_V1_1 and not _signs_version_and_audience(qwed_claims):
+        return False
+    return header.get("alg") == token_format.algorithm
+
+
+def _signs_version_and_audience(qwed_claims: Dict[str, Any]) -> bool:
+    """Whether a 1.1 verdict token's claims name a well-formed verifier
+    version and, where they name an audience at all, a well-formed one."""
+    if verifier_version_of(qwed_claims.get("verifier_version")) is None:
+        return False
+    return "audience" not in qwed_claims or is_audience(qwed_claims["audience"])
 _CONTEXT_ADMISSIONS = frozenset({"ADMIT", "DENY"})
 
 
@@ -442,6 +553,8 @@ class AttestationService:
         self.issuer_did = issuer_did
         self.validity_days = validity_days
         self.validity_seconds = validity_seconds
+        # Signed into every verdict's token as qwed.verifier_version (#734).
+        self.verifier_version = QWED_VERSION
 
         if key_continuity_policy not in ALLOWED_KEY_CONTINUITY_POLICIES:
             raise ValueError(
@@ -499,9 +612,12 @@ class AttestationService:
         it is never replaced by a generated key, because that would issue
         tokens no other replica, and no restart, could verify (#188, #319).
         Its tokens last ``QWED_ATTESTATION_TTL_SECONDS`` (24 hours by
-        default); an unusable value raises AttestationConfigError.
+        default) and name ``QWED_ISSUER_DID`` as their issuer
+        (``did:qwed:node:local`` by default); an unusable value of either
+        raises AttestationConfigError.
         """
         ttl = configured_ttl_seconds()
+        issuer = configured_issuer_did()
         pem = configured_signing_key_pem()
         if pem is None:
             logger.warning(
@@ -511,8 +627,10 @@ class AttestationService:
                 SIGNING_KEY_ENV,
                 SIGNING_KEY_FILE_ENV,
             )
-            return cls(validity_seconds=ttl)
-        return cls(key_continuity_policy="configured", private_key_pem=pem, validity_seconds=ttl)
+            return cls(issuer_did=issuer, validity_seconds=ttl)
+        return cls(
+            issuer_did=issuer, key_continuity_policy="configured", private_key_pem=pem, validity_seconds=ttl,
+        )
 
     def _hash_content(self, content: str) -> str:
         """Create SHA-256 hash of content."""
@@ -524,8 +642,10 @@ class AttestationService:
         proof_data: str | None,
         proof_hash: str | None,
         admission: str | None,
+        proof_encoding: str | None = None,
     ) -> dict[str, Any]:
-        """The claims that bind a token to its answer: ``proof_hash``, and
+        """The claims that bind a token to its answer: ``proof_hash``, how
+        it was computed (``proof_encoding``, #578) where it names one, and
         ``admission`` where the route decides one (#321). Checked here, at
         the signing boundary, not only by the wrapper; a value that is not
         allowed raises ValueError."""
@@ -538,6 +658,12 @@ class AttestationService:
             claims["proof_hash"] = proof_hash
         elif proof_data:
             claims["proof_hash"] = self._hash_content(proof_data)
+        if proof_encoding is not None:
+            # Only a proof_hash bound as is can name how it was computed: a
+            # hash of proof_data is of a string the caller serialized.
+            if proof_encoding != PROOF_ENCODING or proof_hash is None:
+                raise ValueError(f"proof_encoding must be {PROOF_ENCODING!r}, with a proof_hash")
+            claims["proof_encoding"] = proof_encoding
         refusal = _admission_refusal(
             admission,
             status=verification_result.status,
@@ -562,6 +688,8 @@ class AttestationService:
         proof_hash: Optional[str] = None,
         store: bool = True,
         admission: str | None = None,
+        audience: str | None = None,
+        proof_encoding: str | None = None,
     ) -> Attestation:
         """
         Create a signed attestation for a verification result.
@@ -590,6 +718,10 @@ class AttestationService:
                                  that decides none; any other value is
                                  refused, and so is ADMIT for a result that
                                  is not VERIFIED, verified and proven.
+            proof_encoding:      How proof_hash was computed, signed as
+                                 qwed.proof_encoding (#578): PROOF_ENCODING
+                                 or None. Any other value, or one without a
+                                 proof_hash, is refused.
 
         Returns:
             Attestation object with signed JWT.
@@ -601,7 +733,9 @@ class AttestationService:
 
         # Build QWED-specific claims
         qwed_claims = {
-            "version": "1.0",
+            "version": VERDICT_V1_1.version,
+            # The QWED version that decided this result (#734).
+            "verifier_version": self.verifier_version,
             "result": {
                 "status": verification_result.status,
                 "verified": verification_result.verified,
@@ -609,8 +743,13 @@ class AttestationService:
                 "confidence": verification_result.confidence,
             },
             "query_hash": self._hash_content(original_query),
-            **self._binding_claims(verification_result, proof_data, proof_hash, admission),
+            **self._binding_claims(verification_result, proof_data, proof_hash, admission, proof_encoding),
         }
+
+        # Who the token is issued for (#734); None for a caller with no
+        # organisation, whose token then names no audience.
+        if audience is not None:
+            qwed_claims["audience"] = audience
 
         if chain_id:
             qwed_claims["chain_id"] = chain_id
@@ -671,11 +810,25 @@ class AttestationService:
                 f"must fit within 4096-byte verify-side limit"
             )
 
+        # The token's format names its one algorithm (#736). A payload with
+        # no known format is not signed.
+        qwed_claims = payload.get("qwed")
+        version = qwed_claims.get("version") if isinstance(qwed_claims, dict) else None
+        try:
+            token_format = format_of(token_type, version)
+        except UnknownAttestationFormat:
+            raise ValueError("attestation payload names no known format") from None
+        if token_format is VERDICT_V1_1 and verifier_version_of(qwed_claims.get("verifier_version")) is None:
+            raise ValueError("attestation payload names no verifier version")
+        if token_format is VERDICT_V1_1 and "audience" in qwed_claims and not is_audience(qwed_claims["audience"]):
+            raise ValueError("attestation payload names an audience that is not one")
+        algorithm = token_format.algorithm
+
         key_pair = self._ensure_key_pair()
 
         # Build header
         header = {
-            "alg": "ES256",
+            "alg": algorithm,
             "typ": token_type,
             "kid": key_pair.key_id,
         }
@@ -684,7 +837,7 @@ class AttestationService:
         token = jwt.encode(
             payload,
             key_pair.private_key_pem,
-            algorithm="ES256",
+            algorithm=algorithm,
             headers=header,
         )
         return token, header
@@ -720,7 +873,7 @@ class AttestationService:
             "exp": expiry,
             "jti": attestation_id,
             "qwed": {
-                "version": "1.1",
+                "version": CONTEXT_V1_1.version,
                 "document_hash": document_hash,
                 "verdict": verdict,
                 "admission": admission,
@@ -730,11 +883,55 @@ class AttestationService:
         token, _header = self._sign(payload, CONTEXT_TOKEN_TYPE)
         return token
 
+    def create_checkpoint_attestation(
+        self,
+        *,
+        audience: str,
+        head_id: int,
+        head_hash: str,
+        entries: int,
+        issued_at: Optional[int] = None,
+        jti: Optional[str] = None,
+    ) -> Tuple[str, int]:
+        """Sign a checkpoint of an organisation's audit chain head (#578), and
+        return the token and the time it was issued (its ``iat``).
+
+        ``audience`` names the organisation (``org:`` and its number),
+        ``head_id`` and ``head_hash`` the newest chained entry, and
+        ``entries`` how many chained entries the trail had up to it. The
+        header's typ is ``qwed-checkpoint+jwt``: a verdict's or a document's
+        check refuses it. It lasts as long as a verdict's token; check a kept
+        one at its ``iat``. Values of another shape are refused (ValueError).
+        """
+        if not is_audience(audience):
+            raise ValueError("a checkpoint names its organisation as org:<number>")
+        if type(head_id) is not int or head_id < 1 or type(entries) is not int or entries < 1:
+            raise ValueError("a checkpoint names a head id and a count of entries from 1")
+        if not isinstance(head_hash, str) or _ENTRY_HASH.fullmatch(head_hash) is None:
+            raise ValueError("a checkpoint names its head's entry hash: 64 lowercase hex")
+        now, expiry, attestation_id = self._lifetime_claims(issued_at, jti)
+        payload = {
+            "iss": self.issuer_did,
+            "sub": head_hash,
+            "iat": now,
+            "exp": expiry,
+            "jti": attestation_id,
+            "qwed": {
+                "version": CHECKPOINT_V1_0.version,
+                "audience": audience,
+                "head": {"id": head_id, "entry_hash": head_hash},
+                "entries": entries,
+            },
+        }
+        token, _header = self._sign(payload, CHECKPOINT_TOKEN_TYPE)
+        return token, now
+
     def verify_attestation(
         self,
         jwt_token: str,
         trusted_issuers: Optional[List[str]] = None,
         token_type: str = TOKEN_TYPE,
+        at: Optional[int] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
         """
         Verify an attestation JWT.
@@ -745,6 +942,11 @@ class AttestationService:
             token_type:       The typ its verified header must have: a
                               verdict's token by default, or
                               CONTEXT_TOKEN_TYPE for a document's (#319).
+            at:               Unix seconds, not after now: check the token
+                              as it stood then instead of now, issued by
+                              then and not yet expired then (#578), for a
+                              token kept with a record. The key that signed
+                              it must still be this service's.
 
         Returns:
             Tuple of (is_valid, claims, error_message).
@@ -782,18 +984,31 @@ class AttestationService:
             # Verify signature and claims. PyJWT exports decode_complete at
             # module level only from 2.10; the PyJWT class has it from 2.0,
             # and the floor is 2.8 (#517 review).
+            # Only the algorithms of this type's known formats: the version,
+            # and so the one algorithm, can be read only after this check.
             decoded = jwt.PyJWT().decode_complete(
                 jwt_token,
                 public_key,
-                algorithms=["ES256"],
-                options={"verify_signature": True, "verify_exp": True, "require": ["iss", "sub", "iat", "exp", "jti"]},
+                algorithms=algorithms_of(token_type),
+                options={
+                    "verify_signature": True,
+                    "verify_exp": at is None,
+                    "verify_nbf": at is None,
+                    "require": ["iss", "sub", "iat", "exp", "jti"],
+                },
             )
             claims = decoded["payload"]
+            if not _valid_now_or_at(claims, at):
+                logger.debug("Attestation not valid at the time asked (verified)")
+                return False, None, _GENERIC_REJECTION_MSG
 
             # The verified header says which kind of token this is: a
             # document's token is not a verdict's, nor the reverse (#319).
-            if decoded["header"].get("typ") != token_type:
-                logger.debug("Attestation of another type rejected (verified)")
+            # Its typ and qwed.version name the token's format: a format
+            # this release does not know is refused, and the token is held
+            # to the one algorithm its format names (#736).
+            if not _is_of_a_known_format(decoded["header"], claims, token_type):
+                logger.debug("Attestation of another type or format rejected (verified)")
                 return False, None, _GENERIC_REJECTION_MSG
 
             # No token this service signs names a critical extension, and
@@ -809,20 +1024,7 @@ class AttestationService:
                 logger.debug("Attestation naming another key rejected (verified)")
                 return False, None, _GENERIC_REJECTION_MSG
 
-            # Now verified: apply issuer authorization. External issuers have no
-            # key resolution implemented (#275) — silent generic, never enumerate.
-            if claims.get("iss") != self.issuer_did:
-                logger.debug("Attestation issuer not supported (verified)")
-                return False, None, _GENERIC_REJECTION_MSG
-
-            if claims.get("iss") not in trusted_issuers:
-                logger.debug("Untrusted issuer (verified)")
-                return False, None, _GENERIC_REJECTION_MSG
-
-            # Check revocation
-            jti = claims.get("jti")
-            if jti in self._revoked_attestations:
-                logger.debug("Revoked attestation jti=%s rejected", jti)
+            if not self._issued_here_and_not_revoked(claims, trusted_issuers):
                 return False, None, _GENERIC_REJECTION_MSG
 
             return True, claims, None
@@ -838,6 +1040,22 @@ class AttestationService:
             # malformed token, not the server's failure (#523 review).
             logger.debug("Attestation header too deeply nested (silent)")
             return False, None, _GENERIC_REJECTION_MSG
+
+    def _issued_here_and_not_revoked(self, claims: Dict[str, Any], trusted_issuers: List[str]) -> bool:
+        """Verified ``claims``: issuer authorization, then revocation.
+        External issuers have no key resolution implemented (#275), so the
+        refusal is the silent generic one, never enumerated."""
+        if claims.get("iss") != self.issuer_did:
+            logger.debug("Attestation issuer not supported (verified)")
+            return False
+        if claims.get("iss") not in trusted_issuers:
+            logger.debug("Untrusted issuer (verified)")
+            return False
+        jti = claims.get("jti")
+        if jti in self._revoked_attestations:
+            logger.debug("Revoked attestation jti=%s rejected", jti)
+            return False
+        return True
 
     def revoke_attestation(self, attestation_id: str) -> bool:
         """Revoke an attestation by ID, in this service only.
@@ -912,6 +1130,8 @@ def create_verification_attestation(
     proof_data: Optional[str] = None,
     proof_hash: Optional[str] = None,
     admission: str | None = None,
+    audience: str | None = None,
+    proof_encoding: str | None = None,
 ) -> AttestationResult:
     """Create a signed attestation for a verification result.
 
@@ -942,6 +1162,10 @@ def create_verification_attestation(
                      signed as ``qwed.admission`` (#321); None where the route
                      decides none. Any other value is BLOCKED, and so is ADMIT
                      for a result that is not VERIFIED, verified and proven.
+        proof_encoding: How ``proof_hash`` was computed, signed as
+                     ``qwed.proof_encoding`` (#578): a DiagnosticResult's
+                     ``proof_encoding``. A value that is not PROOF_ENCODING,
+                     or one given without ``proof_hash``, is BLOCKED.
 
     Returns:
         AttestationResult with status "ISSUED", "BLOCKED", or "UNVERIFIABLE".
@@ -968,6 +1192,18 @@ def create_verification_attestation(
             token=None,
             error_code="INVALID_PROOF_HASH",
             error="proof_hash must be sha256:<64 hex>",
+        )
+
+    if proof_encoding is not None and (proof_encoding != PROOF_ENCODING or proof_hash is None):
+        logger.warning(
+            "attestation.blocked query_hash=%s reason=INVALID_PROOF_ENCODING",
+            hashlib.sha256(query.encode()).hexdigest()[:16],
+        )
+        return AttestationResult(
+            status=AttestationStatus.BLOCKED,
+            token=None,
+            error_code="INVALID_PROOF_ENCODING",
+            error=f"proof_encoding must be {PROOF_ENCODING!r}, with a proof_hash",
         )
 
     refusal = _admission_refusal(
@@ -1009,7 +1245,8 @@ def create_verification_attestation(
         # and not returned (#319), so keeping it would only grow memory with
         # every VERIFIED response (#320).
         attestation = service.create_attestation(
-            result, query, proof_data, proof_hash=proof_hash, store=False, admission=admission
+            result, query, proof_data, proof_hash=proof_hash, store=False, admission=admission,
+            audience=audience, proof_encoding=proof_encoding,
         )
         return AttestationResult(
             status=AttestationStatus.ISSUED,

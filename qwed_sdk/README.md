@@ -218,6 +218,92 @@ To verify offline, or against keys you pinned, use
 JWKS you hold. A token says the server reached the verdict; whether to act
 on it is still the answer's admission.
 
+A token lives for 24 hours by default (30 days at most). To check one kept with a record after it has expired, give `at=` (Unix seconds, or a timezone-aware `datetime`), the record's time: the token must have been issued by then and not yet expired then, and the time cannot be later than now; everything else is checked as usual. The leeway widens the token's bounds, as it does for the current time: a token that expired within the leeway of that time still verifies. Take the time from the record itself (an audit row's `timestamp`, which the audit chain covers), never from the token or from whoever hands it to you. The key that signed it must still be in the JWKS you give: run the server with a configured signing key (`QWED_SIGNING_KEY`, the same on every replica), since an ephemeral one is replaced on every restart, and save the server's JWKS before you rotate that key (#578). `qwed context validate` and
+`qwed context resolve` take `--at` the same way (Unix seconds, a fraction allowed, or an ISO 8601 time with its offset).
+
+The `proof_ref` is SHA-256 of the engine's evidence in the canonical encoding of the Verification Context spec (v1.0, section 3.3) when the token's `qwed.proof_encoding` is `canonical-json-1`; a token without that claim has one from Python's `json.dumps(evidence, sort_keys=True)` (evidence that encoding cannot hold, and tokens issued before it), except a natural-language maths token issued before it, whose `proof_ref` is SHA-256 of `str(evidence)`, a Python dict repr. A proof an engine already holds as text (the agent-state guard's committed bytes) is hashed as that text.
+
+#### Keep a checkpoint of the audit trail
+
+The audit trail is a hash chain: an edited, reordered or removed entry
+breaks it, but removing the newest entries leaves a shorter chain that still
+verifies. Keep a checkpoint outside the server's database, and check the
+trail against it later:
+
+```bash
+# An admin's access token. The trail is verified first; one that does not verify gets no checkpoint.
+CHECKPOINT=checkpoint-$(date +%F).json
+QWED_ACCESS_TOKEN=$TOKEN qwed audit checkpoint --server https://qwed.example.com --output "$CHECKPOINT"
+# (or: curl -H "Authorization: Bearer $TOKEN" https://qwed.example.com/audit/checkpoint > "$CHECKPOINT")
+
+# Later: does the trail still hold it? On the server...
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -X POST https://qwed.example.com/audit/checkpoint/check \
+     -d "$(jq '{checkpoint, at: .issued_at}' "$CHECKPOINT")"
+
+# ...or offline, against an export (every entry up to the checkpoint's head) and the keys you hold.
+qwed audit check-checkpoint "$CHECKPOINT" --export audit.csv --jwks-file qwed-jwks.json
+```
+
+A checkpoint signs the newest chained entry (its id and hash) and how many
+chained entries the trail had up to it. It holds while the trail still has
+that entry, unchanged, and exactly that many chained entries up to it.
+`qwed audit checkpoint` sends the token only over https (or plain http to
+this machine) and never overwrites a file. `qwed_sdk.verify_checkpoint` and
+`checkpoint_holds` do the offline check in code. A kept checkpoint is checked at its `issued_at`, so
+as for any kept token the server needs a configured signing key (#578).
+
+#### Pin the server's keys in production
+
+By default the client fetches the keys from the server it asked, so the
+check is as good as that connection: whoever controls it can replace the
+answer, sign it with their own key, and serve that key. Give the client the
+keys instead, and it never fetches any:
+
+```python
+import json
+
+# Saved once, over a path you trust: when the server was deployed, or from
+# the public half of its QWED_SIGNING_KEY.
+#   curl https://qwed.example.com/.well-known/jwks.json > qwed-jwks.json
+with open("qwed-jwks.json") as handle:
+    client = QWEDClient(api_key="qwed_...", base_url="https://qwed.example.com", jwks=json.load(handle))
+```
+
+A token no pinned key verifies is refused, and so is every token after the
+server's key changes, until you pin the new one.
+
+Keys are not fetched over plain `http://` from another machine: the check
+fails with `InsecureKeyFetchError` and nothing is requested. `https://`, and
+`http://` on this machine (`localhost`, a loopback address), are fetched as
+before, and a redirect is never followed. No option turns the refusal off: a
+client of a server it reaches over plain http pins the server's keys.
+
+A token also says which QWED version decided the result
+(`qwed.verifier_version`) and which deployment issued it (`iss`):
+
+```python
+# Refuse a verdict decided before a fix you depend on. A token from a server
+# of 14.0.0 or earlier signs no version, and is refused where a minimum is asked.
+claims = client.verify_attestation(result, min_verifier_version="14.0.1")
+
+# A server that sets QWED_ISSUER_DID names itself in its tokens and signed
+# documents. Tell the client which deployment it talks to: every check then
+# expects that issuer, and a token or document from another is refused.
+client = QWEDClient(api_key="qwed_...", base_url="https://qwed.example.com", issuer="did:web:qwed.example.com")
+```
+
+A token also names the organisation it was issued for (`qwed.audience`,
+`org:` and the organisation's number, which you can read from any token the
+server issued to you). A service that is handed tokens can refuse those
+issued for someone else:
+
+```python
+claims = client.verify_attestation(result, audience="org:42")
+```
+
+The CLI takes the issuer too: `qwed context validate document.json --server https://qwed.example.com --issuer did:web:qwed.example.com`.
+
 ### Verification Context documents
 
 A document's `proof_ref` is a commitment anyone can compute, so it does not
@@ -228,14 +314,25 @@ carry `attestation`: its signature over every other field of the document
 it against the server's keys before asking the server:
 
 ```python
+# The maths answer above, restated as a document: its own query and token.
 document = client.create_verification_context_from_diagnostic(
-    diagnostic, query="mean of a == 2", verifier="stats", attestation_token=result.attestation,
+    diagnostic, query="2+2=4", verifier="math", attestation_token=result.attestation,
 )
+# For a SQL answer, send what the engine had besides the query as well:
+#   engine_inputs={"schema_ddl": schema_ddl}
 client.resolve_verification_context(document)        # {"resolved": True}
 client.resolve_verification_context(forged_document) # {"resolved": False, "error": "attestation_invalid"}
 client.validate_verification_context(local_v1_0)     # {"valid": False, "error": "attestation_required"}
 client.validate_verification_context(local_v1_0, require_attestation=False)  # the schema alone
 ```
+
+A token records a decision and does not take the place of the check: the
+server runs the engine again on the query. If it reproduces the verdict, the
+document is `VERIFIED`, and `ADMIT` if the token also signs `ADMIT` and the
+fresh result is admitted. If it does not, or cannot be run again, the
+document is `BLOCKED`. Maths, code and SQL answers can be run again
+(`engine_inputs`: `schema_ddl` and `dialect` for SQL, `language` for code,
+`context` for maths); any other answer cannot.
 
 The server's routes and the CLI check it too, by default:
 

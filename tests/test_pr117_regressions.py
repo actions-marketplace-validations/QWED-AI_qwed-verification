@@ -116,8 +116,9 @@ def test_stats_verifier_masks_translation_exceptions(caplog):
     with caplog.at_level("ERROR"):
         result = verifier.verify_stats("What is the mean of value?", df)
 
-    assert result.status.value == "BLOCKED"
-    assert result.constraint_id == "stats_verifier.validation_error"
+    # A failed translation, as on every route (#519).
+    assert result.status.value == "UNVERIFIABLE"
+    assert result.constraint_id == "translation.failed"
     assert "secret" not in result.agent_message
     assert "secret" not in str(result.developer_fields)
     assert "secret" not in caplog.text
@@ -382,7 +383,9 @@ def test_stats_verifier_fingerprint_failure_blocks(monkeypatch):
     def _boom(*args, **kwargs):
         raise TypeError("unhashable dataset")
 
-    monkeypatch.setattr(stats_verifier.pd.util, "hash_pandas_object", _boom)
+    # The fingerprint feeds every field through this (#737); before, the
+    # failure was put into pandas' row hash, which it no longer calls.
+    monkeypatch.setattr(stats_verifier, "_fingerprint_token", _boom)
 
     verifier = StatsVerifier()
     verifier._translator = MagicMock()

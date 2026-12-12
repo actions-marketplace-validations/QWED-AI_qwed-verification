@@ -232,9 +232,19 @@ export interface AttestationClaims {
     jti: string;
     qwed: {
         version: string;
+        /** The QWED version that decided the result, X.Y.Z (#734); absent in a 1.0 token. */
+        verifier_version?: string;
+        /** Who the token was issued for, "org:" and the organisation's number (#734). */
+        audience?: string;
         result: AttestationResult;
         query_hash?: string;
         proof_hash?: string;
+        /**
+         * How proof_hash was computed (#578): "canonical-json-1", SHA-256 of the evidence in
+         * the Verification Context spec's canonical encoding; absent for the earlier,
+         * Python-specific encoding.
+         */
+        proof_encoding?: string;
         /** The server's admission, ADMIT or BLOCKED, on a route that decides one (#321). */
         admission?: string;
         chain_id?: string;
@@ -343,5 +353,16 @@ export interface QWEDClientOptions {
     baseUrl?: string;
     timeout?: number;
     headers?: Record<string, string>;
+    /**
+     * The server's attestation keys, pinned (#735): a JWKS you got out of
+     * band, such as the one saved when the server was deployed. The client
+     * then verifies with these and never fetches keys, so an attestation is
+     * checked against keys the connection cannot replace. Without it the
+     * keys come from `baseUrl`, and are as good as that connection: they are
+     * fetched over https, or from this machine, and never over plain http
+     * from another. A client of a server reached over plain http pins its
+     * keys.
+     */
+    jwks?: { keys: unknown[] };
 }
 

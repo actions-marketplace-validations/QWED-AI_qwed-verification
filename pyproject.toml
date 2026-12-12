@@ -1,6 +1,6 @@
 [project]
 name = "qwed"
-version = "10.0.0"
+version = "16.0.0"
 description = "Open-source AI verification infrastructure for deterministic verification of LLM outputs, tool calls, code, schemas, and agent state before production execution."
 authors = [
     {name = "Rahul Dass", email = "rahul@qwedai.tech"}
@@ -41,20 +41,23 @@ dependencies = [
     "openai>=1.0.0",
     "anthropic>=0.1.0",
     "python-dotenv>=1.0.0",
-    "sympy>=1.12",
+    # The parsers that decide verdicts: each is capped below its next major,
+    # CI tests the release requirements-server.txt pins, and the engine-floors
+    # job tests the floors (#583). SymPy 1.12 read a claimed 0.0 as the
+    # integer 0, so a matrix claim decided otherwise than on 1.13.
+    "sympy>=1.13,<2",
     "click>=8.1.0",  # CLI framework
-    "z3-solver==5.3.2.0",
+    "z3-solver==5.5.0.0",
     "networkx>=3.0",
     "sqlmodel>=0.0.14",
     "bcrypt>=4.0.1",
-    "passlib[bcrypt]>=1.7.4",
     "pyjwt>=2.8.0,!=2.12.1",
     "cryptography>=41.0.0",
     "python-multipart>=0.0.6",
     "pandas>=2.0.0",
     "numpy>=1.24.0",
     "scipy>=1.10.0",
-    "sqlglot>=20.0.0",
+    "sqlglot>=28.0.0,<31",
     "requests>=2.31.0",
     "httpx>=0.24.0",
     "pyyaml>=6.0.1",
@@ -100,6 +103,7 @@ dev = [
     "pytest-xdist>=3.3.0",
     "pytest-asyncio>=0.21.0",
     "freezegun>=1.4.0",
+    "hypothesis>=6.100,<7",
     "matplotlib>=3.7.0",
     "docker>=7.0.0",
     "jsonschema>=4.20.0",

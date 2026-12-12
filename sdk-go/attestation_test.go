@@ -167,7 +167,7 @@ func TestRefusals(t *testing.T) {
 		{"another answer's token", genuine, "sha256:" + strings.Repeat("f", 64), AttestationOptions{}, ErrAttestation, "another answer"},
 		{"another statement", genuine, testProof, AttestationOptions{Query: "2+2=5"}, ErrAttestation, "another statement"},
 		{"not VERIFIED", sign(t, key.private, defaultHeader(), testClaims(map[string]interface{}{
-			"qwed": map[string]interface{}{"result": map[string]interface{}{"status": "BLOCKED"}, "proof_hash": testProof},
+			"qwed": map[string]interface{}{"version": "1.0", "result": map[string]interface{}{"status": "BLOCKED"}, "proof_hash": testProof},
 		}), false), testProof, AttestationOptions{}, ErrAttestation, "VERIFIED"},
 		{"expired", sign(t, key.private, defaultHeader(), testClaims(map[string]interface{}{"exp": now - 30}), false),
 			testProof, AttestationOptions{}, ErrAttestation, "expired"},
@@ -759,6 +759,224 @@ func TestTheClientChecksTheAttestedAdmission(t *testing.T) {
 	}
 }
 
+func TestVerifyAttestationRefusesATokenOfAnotherFormat(t *testing.T) {
+	// #736: a good signature, and a qwed.version this client does not know.
+	key := newTestKey(t)
+	if _, err := VerifyAttestation(sign(t, key.private, defaultHeader(), testClaims(nil), false), key.jwks, testProof, AttestationOptions{}); err != nil {
+		t.Fatalf("the control, version 1.0: %v", err)
+	}
+	versions := map[string]interface{}{
+		"a later version": "2.0", "a document's version": "1.1", "without its minor part": "1",
+		"with a zero more": "1.00", "with a v": "v1.0", "with a trailing space": "1.0 ", "empty": "",
+		"a number": 1.0, "a list": []string{"1.0"}, "null": nil,
+	}
+	for name, version := range versions {
+		claims := testClaims(nil)
+		claims["qwed"].(map[string]interface{})["version"] = version
+		_, err := VerifyAttestation(sign(t, key.private, defaultHeader(), claims, false), key.jwks, testProof, AttestationOptions{})
+		if !errors.Is(err, ErrAttestation) {
+			t.Fatalf("%s: want a refusal, got %v", name, err)
+		}
+	}
+	missing := testClaims(nil)
+	delete(missing["qwed"].(map[string]interface{}), "version")
+	_, err := VerifyAttestation(sign(t, key.private, defaultHeader(), missing, false), key.jwks, testProof, AttestationOptions{})
+	mustReject(t, err, ErrAttestation, "format this client does not know")
+}
+
+func TestVerifyAttestationAtARecordsTime(t *testing.T) {
+	// #578: a token kept with a record is checked at that time, after it
+	// has expired: issued by then, not yet expired then, and not later than now.
+	key := newTestKey(t)
+	issued := time.Now().Unix() - 3*86400
+	token := sign(t, key.private, defaultHeader(), testClaims(map[string]interface{}{"iat": issued, "exp": issued + 86400}), false)
+	at := func(seconds int64, leeway time.Duration) error {
+		_, err := VerifyAttestation(token, key.jwks, testProof, AttestationOptions{At: time.Unix(seconds, 0), Leeway: leeway})
+		return err
+	}
+
+	if _, err := VerifyAttestation(token, key.jwks, testProof, AttestationOptions{}); !errors.Is(err, ErrAttestation) {
+		t.Fatalf("expired now: want a refusal, got %v", err)
+	}
+	for name, seconds := range map[string]int64{"a minute in": issued + 60, "at iat": issued, "its last second": issued + 86399} {
+		if err := at(seconds, 0); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	refused := map[string]int64{
+		"before iat": issued - 1, "at exp": issued + 86400, "in the future": time.Now().Unix() + 3600,
+	}
+	for name, seconds := range refused {
+		if err := at(seconds, 0); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("%s: want a refusal, got %v", name, err)
+		}
+	}
+	if err := at(issued-5, 5*time.Second); err != nil {
+		t.Fatalf("leeway: %v", err)
+	}
+	// A negative leeway is refused, with or without At (CodeAnt): here
+	// on tokens that verify with no leeway.
+	current := sign(t, key.private, defaultHeader(), testClaims(nil), false)
+	for name, check := range map[string]struct {
+		token string
+		opts  AttestationOptions
+	}{
+		"with At":    {token, AttestationOptions{At: time.Unix(issued+60, 0), Leeway: -time.Second}},
+		"without At": {current, AttestationOptions{Leeway: -time.Second}},
+	} {
+		if _, err := VerifyAttestation(check.token, key.jwks, testProof, check.opts); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("negative leeway %s: want a refusal, got %v", name, err)
+		}
+	}
+	// Half a second ahead is still the future (CodeRabbit: truncating to
+	// whole seconds let it pass). A token that verifies, and a now 200 ms
+	// into its second, so truncating At would land it at or before now.
+	frozen := time.Unix(time.Now().Unix(), int64(200*time.Millisecond))
+	_, err := VerifyAttestation(current, key.jwks, testProof, AttestationOptions{
+		At: frozen.Add(500 * time.Millisecond), Now: func() time.Time { return frozen },
+	})
+	if !errors.Is(err, ErrAttestation) || !strings.Contains(err.Error(), "in the future") {
+		t.Fatalf("half a second ahead: want a refusal for the future, got %v", err)
+	}
+	notBefore := sign(t, key.private, defaultHeader(), testClaims(map[string]interface{}{
+		"iat": issued, "nbf": issued + 100, "exp": issued + 86400,
+	}), false)
+	if _, err := VerifyAttestation(notBefore, key.jwks, testProof, AttestationOptions{At: time.Unix(issued+50, 0)}); !errors.Is(err, ErrAttestation) {
+		t.Fatalf("before nbf: want a refusal, got %v", err)
+	}
+}
+
+func TestVerifyAttestationReadsTheProofEncoding(t *testing.T) {
+	// #578: how qwed.proof_hash was computed; absent in earlier tokens.
+	key := newTestKey(t)
+	named := testClaims(nil)
+	named["qwed"].(map[string]interface{})["proof_encoding"] = "canonical-json-1"
+	claims, err := VerifyAttestation(sign(t, key.private, defaultHeader(), named, false), key.jwks, testProof, AttestationOptions{})
+	if err != nil || claims.QWED.ProofEncoding != "canonical-json-1" {
+		t.Fatalf("a token naming the encoding: %v %+v", err, claims)
+	}
+	claims, err = VerifyAttestation(sign(t, key.private, defaultHeader(), testClaims(nil), false), key.jwks, testProof, AttestationOptions{})
+	if err != nil || claims.QWED.ProofEncoding != "" {
+		t.Fatalf("a token naming none: %v %+v", err, claims)
+	}
+}
+
+// withVerifierVersion is a 1.1 token's claims, signing version (none when nil).
+func withVerifierVersion(version interface{}) map[string]interface{} {
+	claims := testClaims(nil)
+	qwed := claims["qwed"].(map[string]interface{})
+	qwed["version"] = "1.1"
+	if version != nil {
+		qwed["verifier_version"] = version
+	}
+	return claims
+}
+
+func TestVerifyAttestationReadsTheVerifierVersion(t *testing.T) {
+	// #734: a 1.1 token signs the QWED version that decided the result.
+	key := newTestKey(t)
+	verify := func(claims map[string]interface{}, minimum string) error {
+		token := sign(t, key.private, defaultHeader(), claims, false)
+		_, err := VerifyAttestation(token, key.jwks, testProof, AttestationOptions{MinVerifierVersion: minimum})
+		return err
+	}
+
+	token := sign(t, key.private, defaultHeader(), withVerifierVersion("14.1.0"), false)
+	claims, err := VerifyAttestation(token, key.jwks, testProof, AttestationOptions{})
+	if err != nil || claims.QWED.VerifierVersion != "14.1.0" {
+		t.Fatalf("a 1.1 token with its version: %v %+v", err, claims)
+	}
+
+	notVersions := map[string]interface{}{
+		"two parts": "14.1", "four parts": "14.1.0.0", "a v": "v14.1.0", "a trailing space": "14.1.0 ",
+		"a leading space": " 14.1.0", "a newline": "14.1.0\n", "a release candidate": "14.1.0rc1",
+		"a pre-release": "14.1.0-rc.1", "a leading zero": "014.1.0", "a sign": "+14.1.0", "an empty part": "14..0",
+		"seven digits": "1000000.0.0", "fullwidth digits": "\uff11\uff14.1.0", "a zero-width space": "14.1.0\u200b",
+		"empty": "", "a number": 14.1, "a list": []string{"14.1.0"}, "none": nil,
+	}
+	for name, version := range notVersions {
+		if err := verify(withVerifierVersion(version), ""); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("%s: want a refusal, got %v", name, err)
+		}
+	}
+
+	minimums := []struct {
+		signed, minimum string
+		accepted        bool
+	}{
+		{"14.1.0", "14.1.0", true}, {"14.1.1", "14.1.0", true}, {"15.0.0", "14.9.9", true},
+		{"14.0.10", "14.0.9", true}, {"14.0.9", "14.0.10", false}, {"9.0.0", "14.0.0", false},
+		{"14.0.0", "9.0.0", true}, {"13.9.9", "14.0.0", false}, {"14.0.0", "14.0.1", false},
+	}
+	for _, c := range minimums {
+		err := verify(withVerifierVersion(c.signed), c.minimum)
+		if c.accepted && err != nil {
+			t.Fatalf("%s with minimum %s: %v", c.signed, c.minimum, err)
+		}
+		if !c.accepted {
+			mustReject(t, err, ErrAttestation, "below the minimum")
+		}
+	}
+
+	// A 1.0 token signs no version: accepted with no minimum, refused with one.
+	if err := verify(testClaims(nil), ""); err != nil {
+		t.Fatalf("a 1.0 token: %v", err)
+	}
+	mustReject(t, verify(testClaims(nil), "0.0.0"), ErrAttestation, "does not say which QWED version")
+	// A minimum that is not a version refuses every token.
+	for _, minimum := range []string{"14", "14.0", "v14.0.0", "14.0.0 ", "latest"} {
+		mustReject(t, verify(withVerifierVersion("999999.0.0"), minimum), ErrAttestation, "not of the form X.Y.Z")
+	}
+	mustReject(t, CheckVerifierVersion(nil, "0.0.0"), ErrAttestation, "does not say which QWED version")
+}
+
+func TestVerifyAttestationChecksTheAudienceAsked(t *testing.T) {
+	// #734: a token names the organisation it was issued for.
+	key := newTestKey(t)
+	verify := func(signed interface{}, asked string) error {
+		claims := withVerifierVersion("14.1.0")
+		if signed != nil {
+			claims["qwed"].(map[string]interface{})["audience"] = signed
+		}
+		token := sign(t, key.private, defaultHeader(), claims, false)
+		_, err := VerifyAttestation(token, key.jwks, testProof, AttestationOptions{Audience: asked})
+		return err
+	}
+
+	for name, c := range map[string][2]interface{}{
+		"the audience asked": {"org:7", "org:7"}, "none asked": {"org:7", ""}, "none signed, none asked": {nil, ""},
+	} {
+		if err := verify(c[0], c[1].(string)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	refused := map[string][2]interface{}{
+		"another organisation": {"org:8", "org:7"}, "a longer number": {"org:70", "org:7"},
+		"a shorter number": {"org:7", "org:70"}, "a leading zero": {"org:07", "org:7"},
+		"upper case": {"ORG:7", "org:7"}, "a trailing space": {"org:7 ", "org:7"},
+		"a newline": {"org:7\n", "org:7"}, "a zero-width space": {"org:7\u200b", "org:7"},
+		"a fullwidth digit": {"org:\uff17", "org:7"}, "the number alone": {"7", "org:7"},
+		"a number": {7, "org:7"}, "a list": {[]string{"org:7"}, "org:7"}, "no audience": {nil, "org:7"},
+	}
+	for name, c := range refused {
+		if err := verify(c[0], c[1].(string)); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("%s: want a refusal, got %v", name, err)
+		}
+	}
+	mustReject(t, verify(nil, "org:7"), ErrAttestation, "another audience")
+	// An audience is text. A token that carries any other kind is refused,
+	// asked for or not: no server issues one.
+	for name, signed := range map[string]interface{}{
+		"a number": 7, "a list": []string{"org:7"}, "an object": map[string]int{"org": 7}, "true": true,
+	} {
+		if err := verify(signed, ""); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("%s, none asked: want a refusal, got %v", name, err)
+		}
+	}
+	mustReject(t, CheckAudience(nil, "org:7"), ErrAttestation, "another audience")
+	mustReject(t, CheckAudience(&AttestationClaims{}, ""), ErrAttestation, "another audience")
+}
+
 func TestVerifyAttestationChecksAnAdmissionGivenToIt(t *testing.T) {
 	key := newTestKey(t)
 	token := sign(t, key.private, defaultHeader(), withAdmission("BLOCKED"), false)
@@ -780,4 +998,133 @@ func TestVerifyAttestationChecksAnAdmissionGivenToIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustReject(t, CheckAdmission(claims, ""), ErrAttestation, "another admission")
+}
+
+// #735: keys from the connection are the connection's.
+
+func TestPinnedKeysAreUsedAndNeverFetched(t *testing.T) {
+	genuine, attacker := newTestKey(t), newTestKey(t)
+	var requests int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		_ = json.NewEncoder(w).Encode(attacker.jwks)
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	real := answer(sign(t, genuine.private, defaultHeader(), testClaims(nil), false))
+	forged := answer(sign(t, attacker.private, defaultHeader(), testClaims(nil), false))
+
+	// Without pinned keys the connection says whose keys to trust.
+	fetching := NewClient("k", WithBaseURL(server.URL))
+	if _, err := fetching.VerifyAttestation(ctx, forged, AttestationOptions{}); err != nil {
+		t.Fatalf("the forged answer, with the keys its connection serves: %v", err)
+	}
+	if got := atomic.LoadInt32(&requests); got != 1 {
+		t.Fatalf("requests before pinning: %d", got)
+	}
+
+	pinned := NewClient("k", WithBaseURL(server.URL), WithJWKS(genuine.jwks))
+	if _, err := pinned.VerifyAttestation(ctx, real, AttestationOptions{}); err != nil {
+		t.Fatalf("the real answer with pinned keys: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		_, err := pinned.VerifyAttestation(ctx, forged, AttestationOptions{})
+		mustReject(t, err, ErrAttestation, "")
+	}
+	held, err := pinned.GetJWKS(ctx, true)
+	if err != nil || len(held.Keys) != 1 || held.Keys[0].X != genuine.jwks.Keys[0].X {
+		t.Fatalf("GetJWKS with pinned keys: %v %+v", err, held)
+	}
+	if got := atomic.LoadInt32(&requests); got != 1 {
+		t.Fatalf("pinned keys were fetched: %d requests", got)
+	}
+
+	// The pinned keys are a copy: changing the caller's JWKS changes nothing.
+	genuine.jwks.Keys[0] = attacker.jwks.Keys[0]
+	if _, err := pinned.VerifyAttestation(ctx, real, AttestationOptions{}); err != nil {
+		t.Fatalf("after the caller's JWKS changed: %v", err)
+	}
+
+	// Pinned to no key, every token is refused, and nothing is fetched.
+	for name, none := range map[string]*JWKS{"nil": nil, "empty": {}} {
+		empty := NewClient("k", WithBaseURL(server.URL), WithJWKS(none))
+		if _, err := empty.VerifyAttestation(ctx, real, AttestationOptions{}); !errors.Is(err, ErrAttestation) {
+			t.Fatalf("pinned to %s: want a refusal, got %v", name, err)
+		}
+	}
+	if got := atomic.LoadInt32(&requests); got != 1 {
+		t.Fatalf("a client pinned to no key fetched: %d requests", got)
+	}
+}
+
+func TestKeysAreNotFetchedInTheClearFromAnotherMachine(t *testing.T) {
+	key := newTestKey(t)
+	ctx := context.Background()
+	real := answer(sign(t, key.private, defaultHeader(), testClaims(nil), false))
+
+	for _, baseURL := range []string{"http://qwed.example.com", "http://qwed:8000", "http://10.0.0.5:8000"} {
+		client := NewClient("k", WithBaseURL(baseURL))
+		_, err := client.VerifyAttestation(ctx, real, AttestationOptions{})
+		mustReject(t, err, ErrInsecureKeyFetch, "plain http")
+		mustReject(t, err, ErrKeysUnavailable, "")
+		if _, err := client.GetJWKS(ctx, true); !errors.Is(err, ErrInsecureKeyFetch) {
+			t.Fatalf("%s: GetJWKS: %v", baseURL, err)
+		}
+		// With pinned keys nothing is fetched, so the same client verifies.
+		pinned := NewClient("k", WithBaseURL(baseURL), WithJWKS(key.jwks))
+		if _, err := pinned.VerifyAttestation(ctx, real, AttestationOptions{}); err != nil {
+			t.Fatalf("%s with pinned keys: %v", baseURL, err)
+		}
+	}
+}
+
+func TestKeyFetchRefusal(t *testing.T) {
+	fetched := []string{
+		"https://qwed.example.com", "https://qwed.example.com:8443/base/", "https://10.0.0.5", "HTTPS://QWED.EXAMPLE.COM",
+		"http://localhost:8000", "http://localhost", "http://LOCALHOST:8000", "HTTP://localhost:8000",
+		"http://127.0.0.1:8000", "http://127.5.5.5:9000", "http://[::1]:8000",
+	}
+	for _, baseURL := range fetched {
+		if err := KeyFetchRefusal(baseURL); err != nil {
+			t.Fatalf("%q: %v", baseURL, err)
+		}
+	}
+	notFetched := []string{
+		"http://qwed.example.com", "http://qwed:8000", "http://10.0.0.5:8000", "http://192.168.1.10",
+		"http://0.0.0" + ".0:8000", "http://[fe80::1]:8000", "http://localhost.evil.example", "http://evil-localhost",
+		"http://127.0.0.1.evil.example", "http://localhost" + "@evil.example", "http://localhost:8000" + "@evil.example",
+		"http://evil.example/localhost", "http://evil.example#localhost", "http://evil.example?next=http://localhost",
+		"http://localhost.:8000", "http://l\u043ecalhost:8000", "http://127.1:8000", "http://2130706433",
+		"ftp://localhost", "ws://localhost:8000", "file:///etc/passwd", "localhost:8000", "//localhost:8000",
+		"https://", "http://", "", " ",
+	}
+	for _, baseURL := range notFetched {
+		if err := KeyFetchRefusal(baseURL); !errors.Is(err, ErrInsecureKeyFetch) {
+			t.Fatalf("%q: want a refusal, got %v", baseURL, err)
+		}
+	}
+}
+
+func TestKeysAreNotFetchedThroughARedirect(t *testing.T) {
+	// A server the client may ask answers with a redirect to another. The
+	// client does not follow it, so the other server's keys are never read.
+	attacker := newTestKey(t)
+	var elsewhere int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&elsewhere, 1)
+		_ = json.NewEncoder(w).Encode(attacker.jwks)
+	}))
+	defer other.Close()
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+JWKSPath, http.StatusFound)
+	}))
+	defer redirecting.Close()
+	forged := answer(sign(t, attacker.private, defaultHeader(), testClaims(nil), false))
+
+	client := NewClient("k", WithBaseURL(redirecting.URL))
+	_, err := client.VerifyAttestation(context.Background(), forged, AttestationOptions{})
+	mustReject(t, err, ErrKeysUnavailable, "")
+	if got := atomic.LoadInt32(&elsewhere); got != 0 {
+		t.Fatalf("the redirect was followed: %d requests", got)
+	}
 }

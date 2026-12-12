@@ -178,7 +178,7 @@ fn refusals() {
                 &with(
                     claims(),
                     "qwed",
-                    json!({"result": {"status": "BLOCKED"}, "proof_hash": PROOF}),
+                    json!({"version": "1.0", "result": {"status": "BLOCKED"}, "proof_hash": PROOF}),
                 ),
                 false,
             ),
@@ -554,6 +554,231 @@ fn jwks_keys_that_cannot_verify() {
         matches!(error, AttestationError::KeyMismatch(_)),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_token_of_another_format_is_refused_though_its_signature_is_good() {
+    // #736: a good signature, and a qwed.version this client does not know.
+    let (signing, jwks) = key("genuine", KID);
+    let options = AttestationOptions::new();
+    let control = sign(&signing, &header(), &claims(), false);
+    assert!(verify_attestation(&control, &jwks, PROOF, &options).is_ok());
+
+    for version in [
+        json!("2.0"),
+        json!("1.1"),
+        json!("1"),
+        json!("1.00"),
+        json!("v1.0"),
+        json!("1.0 "),
+        json!(""),
+        json!(1.0),
+        json!(["1.0"]),
+        Value::Null,
+    ] {
+        let mut signed = claims();
+        signed["qwed"]["version"] = version.clone();
+        let token = sign(&signing, &header(), &signed, false);
+        assert!(
+            verify_attestation(&token, &jwks, PROOF, &options).is_err(),
+            "version {version}"
+        );
+    }
+    let mut missing = claims();
+    missing["qwed"].as_object_mut().unwrap().remove("version");
+    let token = sign(&signing, &header(), &missing, false);
+    assert!(verify_attestation(&token, &jwks, PROOF, &options).is_err());
+}
+
+#[test]
+fn a_token_kept_with_a_record_is_checked_at_that_time() {
+    // #578: issued by then, not yet expired then, and not later than now.
+    let (signing, jwks) = key("genuine", KID);
+    let issued = now() - 3 * 86_400;
+    let mut old = claims();
+    old["iat"] = json!(issued);
+    old["exp"] = json!(issued + 86_400);
+    let token = sign(&signing, &header(), &old, false);
+    let at = |seconds: i64| UNIX_EPOCH + Duration::from_secs(seconds as u64);
+    let verify = |options: &AttestationOptions| verify_attestation(&token, &jwks, PROOF, options);
+
+    assert!(verify(&AttestationOptions::new()).is_err(), "expired now");
+    for seconds in [issued + 60, issued, issued + 86_399] {
+        assert!(verify(&AttestationOptions::new().at(at(seconds))).is_ok(), "{seconds}");
+    }
+    for seconds in [issued - 1, issued + 86_400, now() + 3_600] {
+        assert!(verify(&AttestationOptions::new().at(at(seconds))).is_err(), "{seconds}");
+    }
+    let with_leeway = AttestationOptions::new()
+        .at(at(issued - 5))
+        .leeway(Duration::from_secs(5));
+    assert!(verify(&with_leeway).is_ok());
+    // Half a second ahead is still the future (CodeRabbit: flooring to whole
+    // seconds let it pass). A token that verifies, and a now 200 ms into its
+    // second, so flooring `at` would land it at or before now.
+    let current = sign(&signing, &header(), &claims(), false);
+    let frozen = UNIX_EPOCH + Duration::from_secs(now() as u64) + Duration::from_millis(200);
+    let ahead = AttestationOptions::new()
+        .now(frozen)
+        .at(frozen + Duration::from_millis(500));
+    rejected(
+        verify_attestation(&current, &jwks, PROOF, &ahead),
+        "in the future",
+    );
+
+    let mut not_before = old.clone();
+    not_before["nbf"] = json!(issued + 100);
+    let token = sign(&signing, &header(), &not_before, false);
+    let options = AttestationOptions::new().at(at(issued + 50));
+    assert!(verify_attestation(&token, &jwks, PROOF, &options).is_err());
+}
+
+#[test]
+fn the_claims_name_the_proof_encoding_where_the_token_does() {
+    // #578: how qwed.proof_hash was computed; absent in earlier tokens.
+    let (signing, jwks) = key("genuine", KID);
+    let options = AttestationOptions::new();
+    let mut named = claims();
+    named["qwed"]["proof_encoding"] = json!("canonical-json-1");
+    let token = sign(&signing, &header(), &named, false);
+    let verified = verify_attestation(&token, &jwks, PROOF, &options).unwrap();
+    assert_eq!(verified.qwed.proof_encoding.as_deref(), Some("canonical-json-1"));
+
+    let token = sign(&signing, &header(), &claims(), false);
+    let verified = verify_attestation(&token, &jwks, PROOF, &options).unwrap();
+    assert_eq!(verified.qwed.proof_encoding, None);
+}
+
+/// A 1.1 token's claims, signing `version` as the verifier's.
+fn with_verifier_version(version: Value) -> Value {
+    let mut signed = claims();
+    signed["qwed"]["version"] = json!("1.1");
+    signed["qwed"]["verifier_version"] = version;
+    signed
+}
+
+#[test]
+fn a_1_1_token_signs_the_verifier_version_and_is_refused_without_one() {
+    // #734: a 1.1 token signs the QWED version that decided the result.
+    let (signing, jwks) = key("genuine", KID);
+    let options = AttestationOptions::new();
+    let token = sign(&signing, &header(), &with_verifier_version(json!("14.1.0")), false);
+    let verified = verify_attestation(&token, &jwks, PROOF, &options).unwrap();
+    assert_eq!(verified.qwed.verifier_version.as_deref(), Some("14.1.0"));
+
+    for version in [
+        json!("14.1"),
+        json!("14.1.0.0"),
+        json!("v14.1.0"),
+        json!("14.1.0 "),
+        json!(" 14.1.0"),
+        json!("14.1.0\n"),
+        json!("14.1.0rc1"),
+        json!("14.1.0-rc.1"),
+        json!("014.1.0"),
+        json!("+14.1.0"),
+        json!("14..0"),
+        json!("1000000.0.0"),
+        json!("\u{ff11}\u{ff14}.1.0"),
+        json!("14.1.0\u{200b}"),
+        json!(""),
+        json!(14.1),
+        json!(["14.1.0"]),
+        Value::Null,
+    ] {
+        let token = sign(&signing, &header(), &with_verifier_version(version.clone()), false);
+        assert!(
+            verify_attestation(&token, &jwks, PROOF, &options).is_err(),
+            "version {version}"
+        );
+    }
+    let mut missing = with_verifier_version(json!("14.1.0"));
+    missing["qwed"].as_object_mut().unwrap().remove("verifier_version");
+    let token = sign(&signing, &header(), &missing, false);
+    assert!(verify_attestation(&token, &jwks, PROOF, &options).is_err());
+}
+
+#[test]
+fn a_token_is_accepted_from_the_minimum_verifier_version_up() {
+    let (signing, jwks) = key("genuine", KID);
+    let verify = |signed: &Value, minimum: &str| {
+        let token = sign(&signing, &header(), signed, false);
+        let options = AttestationOptions::new().min_verifier_version(minimum);
+        verify_attestation(&token, &jwks, PROOF, &options)
+    };
+
+    for (signed, minimum, accepted) in [
+        ("14.1.0", "14.1.0", true),
+        ("14.1.1", "14.1.0", true),
+        ("15.0.0", "14.9.9", true),
+        ("14.0.10", "14.0.9", true),
+        ("14.0.9", "14.0.10", false),
+        ("9.0.0", "14.0.0", false),
+        ("14.0.0", "9.0.0", true),
+        ("13.9.9", "14.0.0", false),
+        ("14.0.0", "14.0.1", false),
+    ] {
+        let result = verify(&with_verifier_version(json!(signed)), minimum);
+        assert_eq!(result.is_ok(), accepted, "{signed} with minimum {minimum}");
+    }
+
+    // A 1.0 token signs no version: refused wherever a minimum is asked.
+    assert!(verify(&claims(), "0.0.0").is_err());
+    // A minimum that is not a version refuses every token.
+    for minimum in ["14", "14.0", "v14.0.0", "14.0.0 ", "latest", ""] {
+        let result = verify(&with_verifier_version(json!("999999.0.0")), minimum);
+        assert!(result.is_err(), "minimum {minimum:?}");
+    }
+}
+
+#[test]
+fn a_token_is_accepted_only_for_the_audience_asked() {
+    // #734: a token names the organisation it was issued for.
+    let (signing, jwks) = key("genuine", KID);
+    let verify = |signed: Option<Value>, asked: Option<&str>| {
+        let mut claims = with_verifier_version(json!("14.1.0"));
+        if let Some(audience) = signed {
+            claims["qwed"]["audience"] = audience;
+        }
+        let token = sign(&signing, &header(), &claims, false);
+        let options = match asked {
+            Some(audience) => AttestationOptions::new().audience(audience),
+            None => AttestationOptions::new(),
+        };
+        verify_attestation(&token, &jwks, PROOF, &options)
+    };
+
+    let verified = verify(Some(json!("org:7")), Some("org:7")).unwrap();
+    assert_eq!(verified.qwed.audience.as_deref(), Some("org:7"));
+    assert!(verify(Some(json!("org:7")), None).is_ok());
+    assert!(verify(None, None).is_ok());
+
+    for (signed, asked) in [
+        (Some(json!("org:8")), "org:7"),
+        (Some(json!("org:70")), "org:7"),
+        (Some(json!("org:7")), "org:70"),
+        (Some(json!("org:07")), "org:7"),
+        (Some(json!("ORG:7")), "org:7"),
+        (Some(json!("org:7 ")), "org:7"),
+        (Some(json!("org:7\n")), "org:7"),
+        (Some(json!("org:7\u{200b}")), "org:7"),
+        (Some(json!("org:\u{ff17}")), "org:7"),
+        (Some(json!("7")), "org:7"),
+        (Some(json!(7)), "org:7"),
+        (Some(json!(["org:7"])), "org:7"),
+        (None, "org:7"),
+        (Some(json!("org:7")), ""),
+        (Some(json!("")), ""),
+    ] {
+        let shown = format!("{signed:?} asked {asked:?}");
+        assert!(verify(signed, Some(asked)).is_err(), "{shown}");
+    }
+    // An audience is text. A token that carries any other kind is refused,
+    // asked for or not: no server issues one.
+    for signed in [json!(7), json!(["org:7"]), json!({"org": 7}), json!(true)] {
+        let shown = format!("{signed}");
+        assert!(verify(Some(signed), None).is_err(), "{shown}, none asked");
+    }
 }
 
 #[test]

@@ -5,26 +5,32 @@ Provides synchronous and asynchronous clients for the QWED API.
 """
 
 import asyncio
+import copy
 import functools
-import threading
-import httpx
-import time
-from typing import List, Dict, Any, Optional
 import os
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import httpx
 
 from qwed_sdk.attestation import (
     DEFAULT_ISSUER,
     JWKS_PATH,
     AttestationError,
+    InsecureKeyFetchError,
     KeyMismatchError,
     KeysUnavailableError,
+    archive_time,
     check_admission,
     document_attestation,
+    key_fetch_refusal,
+    pinned_keys,
     require_answer,
     verify_attestation,
     verify_document_attestation,
 )
-from qwed_sdk.models import VerificationResult, BatchResult, token_fields
+from qwed_sdk.models import BatchResult, VerificationResult, advisory_result
 
 # How long a fetched JWKS is reused, as the server's Cache-Control says.
 _JWKS_MAX_AGE_SECONDS = 300.0
@@ -43,6 +49,27 @@ _JWKS_MIN_REFRESH_SECONDS = 30.0
 # one whose attestation does not verify or is not this document's.
 ATTESTATION_REQUIRED = "attestation_required"
 ATTESTATION_INVALID = "attestation_invalid"
+
+
+def _document_request(document: Dict[str, Any], require_attestation: bool, at: Any) -> Dict[str, Any]:
+    """The body of /verification-context/validate and /resolve; ``at`` as
+    Unix seconds, where given and an attestation is checked (#578): the
+    server reads it only then."""
+    body: Dict[str, Any] = {"document": document, "require_attestation": require_attestation}
+    if at is not None and require_attestation:
+        body["at"] = _sent_seconds(at)
+    return body
+
+
+def _sent_seconds(at: Any) -> float:
+    """``at`` as the JSON number the server receives. The document is checked
+    locally at this same value, so the client and the server judge one time,
+    not one each side of a rounding (CodeRabbit). A time no float holds is
+    refused, not raised as OverflowError (Gitar)."""
+    try:
+        return float(archive_time(at))
+    except OverflowError:
+        raise AttestationError("the time to verify at must be Unix seconds or an aware datetime") from None
 
 
 def _require_document_attestation(document: Any) -> None:
@@ -81,6 +108,16 @@ def _attestation_of(
     return token, proof_ref, admission
 
 
+def _require_safe_key_fetch(base_url: str) -> None:
+    """Raise InsecureKeyFetchError, before any request, unless keys may be
+    fetched from ``base_url`` (see ``key_fetch_refusal``). There is no
+    option that turns this off: a client that cannot fetch keys safely is
+    given them (``jwks=``)."""
+    refusal = key_fetch_refusal(base_url)
+    if refusal is not None:
+        raise InsecureKeyFetchError(refusal)
+
+
 class QWEDClient:
     """
     Synchronous QWED API client.
@@ -97,7 +134,9 @@ class QWEDClient:
         self,
         api_key: str,
         base_url: str = "http://localhost:8000",
-        timeout: float = DEFAULT_TIMEOUT
+        timeout: float = DEFAULT_TIMEOUT,
+        issuer: str = DEFAULT_ISSUER,
+        jwks: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the QWED client.
@@ -106,8 +145,22 @@ class QWEDClient:
             api_key: Your QWED API key (starts with qwed_)
             base_url: QWED API base URL
             timeout: Request timeout in seconds
+            issuer: The issuer the server's attestations name: its
+                QWED_ISSUER_DID where it sets one (#734). Every check of a
+                token or a signed document expects it.
+            jwks: The server's attestation keys, pinned (#735): a JWKS you
+                got out of band, such as the one saved when the server was
+                deployed. The client then verifies with these and never
+                fetches keys, so an attestation is checked against keys the
+                connection cannot replace. Without it the keys come from
+                ``base_url``, and are as good as that connection: they are
+                fetched over https, or from this machine, and never over
+                plain http from another (InsecureKeyFetchError). A client of
+                a server reached over plain http pins its keys.
         """
         self.api_key = api_key
+        self.issuer = issuer
+        self._pinned_jwks = None if jwks is None else pinned_keys(jwks)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client = httpx.Client(timeout=timeout)
@@ -131,6 +184,7 @@ class QWEDClient:
                 from self._jwks_error
 
     def _fetch_jwks(self) -> dict[str, Any]:
+        _require_safe_key_fetch(self.base_url)
         try:
             response = self._client.get(f"{self.base_url}{JWKS_PATH}")
             response.raise_for_status()
@@ -143,10 +197,17 @@ class QWEDClient:
         return jwks
 
     def get_jwks(self, refresh: bool = False) -> Dict[str, Any]:
-        """The server's attestation keys (GET /.well-known/jwks.json, no API
-        key), reused for five minutes as the server's Cache-Control says.
-        Raises KeysUnavailableError if they cannot be fetched, and for
-        _JWKS_MIN_REFRESH_SECONDS after, unless ``refresh``."""
+        """The keys attestations are verified with: the pinned ones where
+        the client was given any (never fetched, ``refresh`` or not), else
+        the server's (GET /.well-known/jwks.json, no API key), reused for
+        five minutes as the server's Cache-Control says. Raises
+        KeysUnavailableError if they cannot be fetched, and for
+        _JWKS_MIN_REFRESH_SECONDS after, unless ``refresh``;
+        InsecureKeyFetchError, with no request made, if they would come over
+        plain http from another machine."""
+        if self._pinned_jwks is not None:
+            # A copy: what the caller does with it does not change the pins.
+            return copy.deepcopy(self._pinned_jwks)
         if not refresh and self._jwks_fresh():
             return self._jwks
         with self._jwks_lock:
@@ -162,7 +223,9 @@ class QWEDClient:
         those another caller fetched meanwhile, else a fresh fetch if the
         last one ended at least _JWKS_MIN_REFRESH_SECONDS ago. Within that,
         the last fetch's failure if it failed (not a missing key, #513), else
-        None."""
+        None. With pinned keys there are no others: None."""
+        if self._pinned_jwks is not None:
+            return None
         with self._jwks_lock:
             if self._jwks is not None and self._jwks is not used:
                 return self._jwks
@@ -176,8 +239,11 @@ class QWEDClient:
         result: VerificationResult | dict[str, Any],
         query: Optional[str] = None,
         *,
-        issuer: str = DEFAULT_ISSUER,
+        issuer: Optional[str] = None,
         leeway: int = 0,
+        min_verifier_version: Optional[str] = None,
+        audience: Optional[str] = None,
+        at: Any = None,
     ) -> Dict[str, Any]:
         """Verify an answer's attestation against this server's keys and
         return its claims; raise qwed_sdk.attestation.AttestationError if it
@@ -185,13 +251,22 @@ class QWEDClient:
         the admission it carries, which the token must sign (none if it
         carries none, #321).
 
-        ``query``, when given, must be the statement the verdict covers. To
-        verify against keys you pinned, use
-        qwed_sdk.attestation.verify_attestation with your JWKS.
+        ``query``, when given, must be the statement the verdict covers.
+        ``issuer``, when given, is expected in place of the client's.
+        ``min_verifier_version``, when given ("X.Y.Z"), refuses a token
+        decided by an older QWED version, or one that signs no version
+        (#734). ``audience``, when given ("org:" and your organisation's
+        number), refuses a token issued for another organisation, or one
+        that names none. ``at``, when given, checks the token as it stood
+        at that time, not now (#578): see
+        qwed_sdk.attestation.verify_attestation. To verify against keys you
+        pinned, use qwed_sdk.attestation.verify_attestation with your JWKS.
         """
         token, proof_ref, admission = _attestation_of(result)
         verify = functools.partial(
-            verify_attestation, token, proof_ref=proof_ref, query=query, issuer=issuer, leeway=leeway,
+            verify_attestation, token, proof_ref=proof_ref, query=query, leeway=leeway,
+            issuer=self.issuer if issuer is None else issuer,
+            min_verifier_version=min_verifier_version, audience=audience, at=at,
         )
         jwks = self.get_jwks()
         try:
@@ -243,16 +318,28 @@ class QWEDClient:
         verifier: str,
         verifier_version: Optional[str] = None,
         attestation_token: Optional[str] = None,
+        engine_inputs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Create a schema-valid Verification Context from a DiagnosticResult.
 
         The server records the diagnostic without vouching for it: the
         message and developer fields are kept under
-        ``developer_fields.caller_supplied`` and decide nothing. The admission
-        is DENY unless ``attestation_token`` signs ADMIT for this verdict
-        (#321), as a token from a maths, code, SQL or natural-language answer,
-        or an agent or batch item's,
-        that the server admitted does.
+        ``developer_fields.caller_supplied`` and decide nothing.
+
+        A VERIFIED diagnostic needs ``attestation_token``, and the server
+        then runs the engine that signed it again on ``query`` (#733). If
+        the engine reproduces the verdict, the document is VERIFIED, and
+        ADMIT if the token also signs ADMIT (#321) and the fresh result is
+        admitted. If it does not, or cannot be run again, the document is
+        BLOCKED. Maths, code and SQL can be run again; an answer of any
+        other kind (natural language, an agent's) cannot.
+
+        ``engine_inputs`` are what the engine had besides the statement, as
+        its ``/verify`` route takes them: ``{"schema_ddl": ..., "dialect":
+        ...}`` for SQL (the schema is required), ``{"language": ...}`` for
+        code, ``{"context": ...}`` for maths. Inputs with which the engine
+        does not reproduce the answer's verdict and ``proof_ref`` give
+        BLOCKED.
 
         The document returned is spec v1.1, signed by the server: its
         ``attestation`` is what validate_verification_context and
@@ -267,6 +354,9 @@ class QWEDClient:
                 "verifier": verifier,
                 "verifier_version": verifier_version,
                 "attestation_token": attestation_token,
+                # Left out when not given, so the request is one an earlier
+                # server accepts.
+                **({} if engine_inputs is None else {"engine_inputs": engine_inputs}),
             },
         )
 
@@ -274,8 +364,9 @@ class QWEDClient:
         self,
         document: Dict[str, Any],
         *,
-        issuer: str = DEFAULT_ISSUER,
+        issuer: Optional[str] = None,
         leeway: int = 0,
+        at: Any = None,
     ) -> Dict[str, Any]:
         """Verify a Verification Context document's ``attestation`` against
         this server's keys and return its claims; raise
@@ -284,7 +375,10 @@ class QWEDClient:
         pinned, use qwed_sdk.attestation.verify_document_attestation.
         """
         _require_document_attestation(document)
-        verify = functools.partial(verify_document_attestation, document, issuer=issuer, leeway=leeway)
+        verify = functools.partial(
+            verify_document_attestation, document, leeway=leeway, issuer=self.issuer if issuer is None else issuer,
+            at=at,
+        )
         jwks = self.get_jwks()
         try:
             return verify(jwks)
@@ -295,14 +389,14 @@ class QWEDClient:
                 raise
             return verify(newer)
 
-    def _document_refusal(self, document: Dict[str, Any]) -> Optional[str]:
+    def _document_refusal(self, document: Dict[str, Any], at: Any = None) -> Optional[str]:
         """The error to report for a document whose attestation is required,
         or None if it verifies. Keys that cannot be fetched decide nothing,
         so KeysUnavailableError is raised, not reported as invalid."""
         if document_attestation(document) is None:
             return ATTESTATION_REQUIRED
         try:
-            self.verify_document_attestation(document)
+            self.verify_document_attestation(document, at=None if at is None else _sent_seconds(at))
         except KeysUnavailableError:
             raise
         except AttestationError:
@@ -310,7 +404,7 @@ class QWEDClient:
         return None
 
     def validate_verification_context(
-        self, document: Dict[str, Any], require_attestation: bool = True,
+        self, document: Dict[str, Any], require_attestation: bool = True, at: Any = None,
     ) -> Dict[str, Any]:
         """Validate a Verification Context document against its schema.
 
@@ -320,18 +414,20 @@ class QWEDClient:
         "attestation_required"}``; one whose attestation does not verify or
         is not this document's, ``"attestation_invalid"``. Pass
         ``require_attestation=False`` to validate the schema alone, as for a
-        v1.0 document built locally.
+        v1.0 document built locally. ``at``, when given, checks the
+        attestation at that time instead of now, here and on the server
+        (#578): see qwed_sdk.attestation.verify_document_attestation.
         """
-        if require_attestation and (refusal := self._document_refusal(document)) is not None:
+        if require_attestation and (refusal := self._document_refusal(document, at)) is not None:
             return {"valid": False, "error": refusal}
         return self._request(
             "POST",
             "/verification-context/validate",
-            json={"document": document, "require_attestation": require_attestation},
+            json=_document_request(document, require_attestation, at),
         )
 
     def resolve_verification_context(
-        self, document: Dict[str, Any], require_attestation: bool = True,
+        self, document: Dict[str, Any], require_attestation: bool = True, at: Any = None,
     ) -> Dict[str, Any]:
         """Resolve the proof_ref commitment for a Verification Context document.
 
@@ -342,12 +438,12 @@ class QWEDClient:
         issued the document. Pass ``require_attestation=False`` to resolve
         the commitment alone.
         """
-        if require_attestation and (refusal := self._document_refusal(document)) is not None:
+        if require_attestation and (refusal := self._document_refusal(document, at)) is not None:
             return {"resolved": False, "error": refusal}
         return self._request(
             "POST",
             "/verification-context/resolve",
-            json={"document": document, "require_attestation": require_attestation},
+            json=_document_request(document, require_attestation, at),
         )
 
     def verify(
@@ -537,14 +633,21 @@ class QWEDClient:
         min_confidence: float = 0.95
     ) -> VerificationResult:
         """
-        Verify with multi-engine consensus.
+        Run multi-engine consensus on a query: advisory only (#633).
+
+        The engines decide a model's translations of the query, so the
+        result is never verified, whatever the server answers: the status
+        is UNVERIFIABLE or BLOCKED, ``is_verified`` is False, and it has no
+        attestation, proof_ref or admission; nor has the response copy in
+        ``result`` (see ``qwed_sdk.models.advisory_result``). Read it as a
+        signal for review.
 
         Args:
-            query: The query to verify
-            mode: Verification mode ("single", "high", "maximum")
+            query: The query to check
+            mode: How many engines run ("single", "high", "maximum")
             min_confidence: Minimum confidence threshold (0.0 to 1.0)
         """
-        start = time.time()
+        start_ns = time.monotonic_ns()
         data = self._request(
             "POST",
             "/verify/consensus",
@@ -554,24 +657,11 @@ class QWEDClient:
                 "min_confidence": min_confidence
             }
         )
-        data["latency_ms"] = (time.time() - start) * 1000
-        # The API returns a structure that VerificationResult.from_dict can handle
-        # provided we treat the response as the "result" dictionary or map fields.
-        # The API returns: { "final_answer": ..., "confidence": ..., "verification_chain": ... }
-        # We wrap this in a VerificationResult.
+        data["latency_ms"] = (time.monotonic_ns() - start_ns) / 1_000_000
+        # Advisory whatever the server answers (#633): not its status,
+        # meets_requirement or attestation.
+        return advisory_result(data, data["latency_ms"])
 
-        # The server's status, and meets_requirement, which it sets only for
-        # a VERIFIED result that meets the confidence (#269); a truthy value
-        # that is not exactly True admits nothing (GHSA-jppc-7r58-7pjh).
-        return VerificationResult(
-            status=data.get("status") or ("VERIFIED" if data.get("meets_requirement") is True else "UNVERIFIED"),
-            is_verified=data.get("meets_requirement") is True,
-            result=data,
-            latency_ms=data.get("latency_ms", 0.0) or (time.time() - start) * 1000,
-            # So verify_attestation works on a consensus answer too (#319).
-            **token_fields(data),
-        )
-    
     def verify_image(
         self,
         image_path: str,
@@ -661,9 +751,15 @@ class QWEDAsyncClient:
         self,
         api_key: str,
         base_url: str = "http://localhost:8000",
-        timeout: float = DEFAULT_TIMEOUT
+        timeout: float = DEFAULT_TIMEOUT,
+        issuer: str = DEFAULT_ISSUER,
+        jwks: Optional[Dict[str, Any]] = None,
     ):
         self.api_key = api_key
+        # The issuer the server's attestations name; see QWEDClient.
+        self.issuer = issuer
+        # Pinned keys (#735); see QWEDClient.
+        self._pinned_jwks = None if jwks is None else pinned_keys(jwks)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client: Optional[httpx.AsyncClient] = None
@@ -687,6 +783,7 @@ class QWEDAsyncClient:
                 from self._jwks_error
 
     async def _fetch_jwks(self) -> dict[str, Any]:
+        _require_safe_key_fetch(self.base_url)
         if not self._client:
             raise RuntimeError("Client not initialized. Use 'async with' context.")
         # Recorded when the fetch ends; a cancelled task records nothing.
@@ -703,6 +800,9 @@ class QWEDAsyncClient:
 
     async def get_jwks(self, refresh: bool = False) -> Dict[str, Any]:
         """The server's attestation keys; see QWEDClient.get_jwks."""
+        if self._pinned_jwks is not None:
+            # A copy: what the caller does with it does not change the pins.
+            return copy.deepcopy(self._pinned_jwks)
         if not refresh and self._jwks_fresh():
             return self._jwks
         async with self._jwks_lock:
@@ -714,6 +814,8 @@ class QWEDAsyncClient:
 
     async def _jwks_after_mismatch(self, used: dict[str, Any]) -> dict[str, Any] | None:
         """See QWEDClient._jwks_after_mismatch."""
+        if self._pinned_jwks is not None:
+            return None
         async with self._jwks_lock:
             if self._jwks is not None and self._jwks is not used:
                 return self._jwks
@@ -727,13 +829,18 @@ class QWEDAsyncClient:
         result: VerificationResult | dict[str, Any],
         query: Optional[str] = None,
         *,
-        issuer: str = DEFAULT_ISSUER,
+        issuer: Optional[str] = None,
         leeway: int = 0,
+        min_verifier_version: Optional[str] = None,
+        audience: Optional[str] = None,
+        at: Any = None,
     ) -> Dict[str, Any]:
         """Verify an answer's attestation; see QWEDClient.verify_attestation."""
         token, proof_ref, admission = _attestation_of(result)
         verify = functools.partial(
-            verify_attestation, token, proof_ref=proof_ref, query=query, issuer=issuer, leeway=leeway,
+            verify_attestation, token, proof_ref=proof_ref, query=query, leeway=leeway,
+            issuer=self.issuer if issuer is None else issuer,
+            min_verifier_version=min_verifier_version, audience=audience, at=at,
         )
         jwks = await self.get_jwks()
         try:
@@ -790,16 +897,28 @@ class QWEDAsyncClient:
         verifier: str,
         verifier_version: Optional[str] = None,
         attestation_token: Optional[str] = None,
+        engine_inputs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Create a schema-valid Verification Context from a DiagnosticResult.
 
         The server records the diagnostic without vouching for it: the
         message and developer fields are kept under
-        ``developer_fields.caller_supplied`` and decide nothing. The admission
-        is DENY unless ``attestation_token`` signs ADMIT for this verdict
-        (#321), as a token from a maths, code, SQL or natural-language answer,
-        or an agent or batch item's,
-        that the server admitted does.
+        ``developer_fields.caller_supplied`` and decide nothing.
+
+        A VERIFIED diagnostic needs ``attestation_token``, and the server
+        then runs the engine that signed it again on ``query`` (#733). If
+        the engine reproduces the verdict, the document is VERIFIED, and
+        ADMIT if the token also signs ADMIT (#321) and the fresh result is
+        admitted. If it does not, or cannot be run again, the document is
+        BLOCKED. Maths, code and SQL can be run again; an answer of any
+        other kind (natural language, an agent's) cannot.
+
+        ``engine_inputs`` are what the engine had besides the statement, as
+        its ``/verify`` route takes them: ``{"schema_ddl": ..., "dialect":
+        ...}`` for SQL (the schema is required), ``{"language": ...}`` for
+        code, ``{"context": ...}`` for maths. Inputs with which the engine
+        does not reproduce the answer's verdict and ``proof_ref`` give
+        BLOCKED.
 
         The document returned is spec v1.1, signed by the server: its
         ``attestation`` is what validate_verification_context and
@@ -814,6 +933,9 @@ class QWEDAsyncClient:
                 "verifier": verifier,
                 "verifier_version": verifier_version,
                 "attestation_token": attestation_token,
+                # Left out when not given, so the request is one an earlier
+                # server accepts.
+                **({} if engine_inputs is None else {"engine_inputs": engine_inputs}),
             },
         )
 
@@ -821,13 +943,17 @@ class QWEDAsyncClient:
         self,
         document: Dict[str, Any],
         *,
-        issuer: str = DEFAULT_ISSUER,
+        issuer: Optional[str] = None,
         leeway: int = 0,
+        at: Any = None,
     ) -> Dict[str, Any]:
         """Verify a Verification Context document's attestation; see
         QWEDClient.verify_document_attestation."""
         _require_document_attestation(document)
-        verify = functools.partial(verify_document_attestation, document, issuer=issuer, leeway=leeway)
+        verify = functools.partial(
+            verify_document_attestation, document, leeway=leeway, issuer=self.issuer if issuer is None else issuer,
+            at=at,
+        )
         jwks = await self.get_jwks()
         try:
             return verify(jwks)
@@ -837,12 +963,12 @@ class QWEDAsyncClient:
                 raise
             return verify(newer)
 
-    async def _document_refusal(self, document: Dict[str, Any]) -> Optional[str]:
+    async def _document_refusal(self, document: Dict[str, Any], at: Any = None) -> Optional[str]:
         """See QWEDClient._document_refusal."""
         if document_attestation(document) is None:
             return ATTESTATION_REQUIRED
         try:
-            await self.verify_document_attestation(document)
+            await self.verify_document_attestation(document, at=None if at is None else _sent_seconds(at))
         except KeysUnavailableError:
             raise
         except AttestationError:
@@ -850,29 +976,29 @@ class QWEDAsyncClient:
         return None
 
     async def validate_verification_context(
-        self, document: Dict[str, Any], require_attestation: bool = True,
+        self, document: Dict[str, Any], require_attestation: bool = True, at: Any = None,
     ) -> Dict[str, Any]:
         """Validate a Verification Context document; see
         QWEDClient.validate_verification_context."""
-        if require_attestation and (refusal := await self._document_refusal(document)) is not None:
+        if require_attestation and (refusal := await self._document_refusal(document, at)) is not None:
             return {"valid": False, "error": refusal}
         return await self._request(
             "POST",
             "/verification-context/validate",
-            json={"document": document, "require_attestation": require_attestation},
+            json=_document_request(document, require_attestation, at),
         )
 
     async def resolve_verification_context(
-        self, document: Dict[str, Any], require_attestation: bool = True,
+        self, document: Dict[str, Any], require_attestation: bool = True, at: Any = None,
     ) -> Dict[str, Any]:
         """Resolve a Verification Context document's proof_ref; see
         QWEDClient.resolve_verification_context."""
-        if require_attestation and (refusal := await self._document_refusal(document)) is not None:
+        if require_attestation and (refusal := await self._document_refusal(document, at)) is not None:
             return {"resolved": False, "error": refusal}
         return await self._request(
             "POST",
             "/verification-context/resolve",
-            json={"document": document, "require_attestation": require_attestation},
+            json=_document_request(document, require_attestation, at),
         )
 
     async def verify(
@@ -963,8 +1089,10 @@ class QWEDAsyncClient:
         mode: str = "single",
         min_confidence: float = 0.95
     ) -> VerificationResult:
-        """Verify with multi-engine consensus."""
-        start = time.time()
+        """Run multi-engine consensus on a query: advisory only (#633), so
+        the result is never verified, whatever the server answers. See
+        ``QWEDClient.verify_consensus``."""
+        start_ns = time.monotonic_ns()
         data = await self._request(
             "POST",
             "/verify/consensus",
@@ -975,17 +1103,9 @@ class QWEDAsyncClient:
             }
         )
 
-        # The server's status, and meets_requirement, which it sets only for
-        # a VERIFIED result that meets the confidence (#269); a truthy value
-        # that is not exactly True admits nothing (GHSA-jppc-7r58-7pjh).
-        return VerificationResult(
-            status=data.get("status") or ("VERIFIED" if data.get("meets_requirement") is True else "UNVERIFIED"),
-            is_verified=data.get("meets_requirement") is True,
-            result=data,
-            latency_ms=data.get("latency_ms", 0.0) or (time.time() - start) * 1000,
-            # So verify_attestation works on a consensus answer too (#319).
-            **token_fields(data),
-        )
+        # Advisory whatever the server answers (#633): not its status,
+        # meets_requirement or attestation.
+        return advisory_result(data, data.get("latency_ms", 0.0) or (time.monotonic_ns() - start_ns) / 1_000_000)
 
     async def verify_image(
         self,

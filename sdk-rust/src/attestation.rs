@@ -42,6 +42,12 @@ pub const DEFAULT_ISSUER: &str = "did:qwed:node:local";
 /// Where a QWED server publishes its attestation keys.
 pub const JWKS_PATH: &str = "/.well-known/jwks.json";
 const TOKEN_TYPE: &str = "qwed-attestation+jwt";
+/// A token's format is named by its `typ` and its `qwed.version`, and names
+/// its one algorithm, ES256, which is checked before any key is used (#736).
+/// A 1.1 token also signs the QWED version that decided the result (#734);
+/// servers before that issue 1.0.
+const TOKEN_VERSION_1_0: &str = "1.0";
+const TOKEN_VERSION_1_1: &str = "1.1";
 
 /// How long a fetched JWKS is reused, as the server's Cache-Control says.
 const JWKS_MAX_AGE: Duration = Duration::from_secs(300);
@@ -125,10 +131,23 @@ pub struct AttestedResult {
 pub struct QwedClaims {
     #[serde(default)]
     pub version: Option<String>,
+    /// The QWED version that decided the result, `X.Y.Z` (#734); `None` in a
+    /// 1.0 token, which signs none.
+    #[serde(default)]
+    pub verifier_version: Option<String>,
+    /// Who the token was issued for, `org:` and the organisation's number
+    /// (#734); `None` where the token names none.
+    #[serde(default)]
+    pub audience: Option<String>,
     pub result: AttestedResult,
     #[serde(default)]
     pub query_hash: Option<String>,
     pub proof_hash: String,
+    /// How `proof_hash` was computed (#578): `canonical-json-1`, SHA-256 of
+    /// the evidence in the Verification Context spec's canonical encoding;
+    /// `None` for the earlier, Python-specific encoding.
+    #[serde(default)]
+    pub proof_encoding: Option<String>,
     /// The server's admission, `ADMIT` or `BLOCKED`, on a route that decides
     /// one (#321); `None` otherwise.
     #[serde(default)]
@@ -169,6 +188,19 @@ pub struct AttestationOptions {
     /// requires that the token signs none. [`QWEDClient::verify_attestation`]
     /// does this check for you.
     pub admission: Option<String>,
+    /// When set (`X.Y.Z`), the oldest QWED version whose verdict is accepted
+    /// (#734): the token must sign that version or a later one. A token that
+    /// signs no version is refused.
+    pub min_verifier_version: Option<String>,
+    /// When set (`org:` and the organisation's number), who the token must
+    /// have been issued for (#734). A token that names no audience is
+    /// refused.
+    pub audience: Option<String>,
+    /// When set, not after now: check the token as it stood then instead of
+    /// now, issued by then and not yet expired then (#578). For a token kept
+    /// with a record, at the record's time, once it has expired; the key that
+    /// signed it must still be in the JWKS given.
+    pub at: Option<SystemTime>,
 }
 
 impl AttestationOptions {
@@ -201,11 +233,90 @@ impl AttestationOptions {
         self
     }
 
+    /// Check the token as it stood at `at`, a time not after now (#578).
+    pub fn at(mut self, at: SystemTime) -> Self {
+        self.at = Some(at);
+        self
+    }
+
     /// Check the token signs `admission`, the answer's (#321).
     pub fn admission(mut self, admission: impl Into<String>) -> Self {
         self.admission = Some(admission.into());
         self
     }
+
+    /// Accept only a token issued for `audience`, `org:` and the
+    /// organisation's number (#734). A token that names none is then refused.
+    pub fn audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = Some(audience.into());
+        self
+    }
+
+    /// Accept only a verdict decided by QWED `minimum` (`X.Y.Z`) or later
+    /// (#734). A token that signs no version is then refused.
+    pub fn min_verifier_version(mut self, minimum: impl Into<String>) -> Self {
+        self.min_verifier_version = Some(minimum.into());
+        self
+    }
+}
+
+/// A QWED version written exactly as `X.Y.Z`: three numbers in ASCII digits,
+/// none with a leading zero or more than six digits, and nothing before,
+/// between or after them.
+fn verifier_version_parts(version: &str) -> Option<[u32; 3]> {
+    let mut parts = [0u32; 3];
+    let mut fields = version.split('.');
+    for part in parts.iter_mut() {
+        let field = fields.next()?;
+        if field.is_empty()
+            || field.len() > 6
+            || (field.len() > 1 && field.starts_with('0'))
+            || !field.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        *part = field.parse().ok()?;
+    }
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(parts)
+}
+
+/// An error unless the verified `claims` name `audience` as who the token
+/// was issued for (#734). The two are compared as written. A token that
+/// names no audience is refused, and so is an empty `audience`.
+pub fn check_audience(claims: &AttestationClaims, audience: &str) -> Result<(), AttestationError> {
+    if audience.is_empty() || claims.qwed.audience.as_deref() != Some(audience) {
+        return Err(rejected(
+            "attestation was issued for another audience (audience differs)",
+        ));
+    }
+    Ok(())
+}
+
+/// An error unless the verified `claims` sign a QWED version of at least
+/// `minimum` (`X.Y.Z`, #734). A token that signs no version is refused, and
+/// so is a `minimum` that is not a version, so that a mistyped one refuses
+/// every token.
+pub fn check_verifier_version(
+    claims: &AttestationClaims,
+    minimum: &str,
+) -> Result<(), AttestationError> {
+    let least = verifier_version_parts(minimum)
+        .ok_or_else(|| rejected("the minimum verifier version is not of the form X.Y.Z"))?;
+    let signed = claims
+        .qwed
+        .verifier_version
+        .as_deref()
+        .and_then(verifier_version_parts)
+        .ok_or_else(|| rejected("attestation does not say which QWED version decided it"))?;
+    if signed < least {
+        return Err(rejected(
+            "attestation was decided by a QWED version below the minimum",
+        ));
+    }
+    Ok(())
 }
 
 /// An error unless the verified `claims` sign `admission`: the answer's
@@ -279,6 +390,48 @@ fn verifying_key(jwk: &Jwk) -> Result<VerifyingKey, AttestationError> {
 
 const NANOS: i128 = 1_000_000_000;
 
+/// Expiry and `nbf` at the current time, or, with `options.at`, the token as
+/// it stood then (#578). As RFC 7519, PyJWT and the other SDKs: expired once
+/// the time reaches exp, and not valid while it is before an nbf the token
+/// carries. The leeway counts in full, a fraction of a second included.
+fn check_times(
+    claims: &AttestationClaims,
+    options: &AttestationOptions,
+) -> Result<(), AttestationError> {
+    let now = unix_nanos(options.now.unwrap_or_else(SystemTime::now));
+    let leeway = options.leeway.as_nanos() as i128;
+    let Some(at) = options.at else {
+        if now >= i128::from(claims.exp) * NANOS + leeway {
+            return Err(rejected("attestation has expired"));
+        }
+        if claims
+            .nbf
+            .is_some_and(|nbf| now + leeway < i128::from(nbf) * NANOS)
+        {
+            return Err(rejected("attestation is not yet valid (nbf)"));
+        }
+        return Ok(());
+    };
+    let at = unix_nanos(at);
+    // The leeway widens the token's bounds, not this one.
+    if at > now {
+        return Err(rejected("the time to verify at is in the future"));
+    }
+    if i128::from(claims.iat) * NANOS > at + leeway {
+        return Err(rejected("attestation was issued after that time"));
+    }
+    if claims
+        .nbf
+        .is_some_and(|nbf| i128::from(nbf) * NANOS > at + leeway)
+    {
+        return Err(rejected("attestation was not yet valid at that time (nbf)"));
+    }
+    if at >= i128::from(claims.exp) * NANOS + leeway {
+        return Err(rejected("attestation had expired at that time"));
+    }
+    Ok(())
+}
+
 /// `time` in nanoseconds since the Unix epoch.
 fn unix_nanos(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
@@ -346,19 +499,30 @@ pub fn verify_attestation(
     if claims.iss != issuer {
         return Err(rejected("claims do not verify (issuer differs)"));
     }
-    // As RFC 7519, PyJWT and the other SDKs: expired once now reaches exp,
-    // and not valid while now is before an nbf the token carries. The leeway
-    // counts in full, a fraction of a second included.
-    let now = unix_nanos(options.now.unwrap_or_else(SystemTime::now));
-    let leeway = options.leeway.as_nanos() as i128;
-    if now >= i128::from(claims.exp) * NANOS + leeway {
-        return Err(rejected("attestation has expired"));
+    check_times(&claims, options)?;
+    // A format this client does not know is refused (#736), and a 1.1 token
+    // says which QWED version decided it (#734).
+    match claims.qwed.version.as_deref() {
+        Some(TOKEN_VERSION_1_0) => {}
+        Some(TOKEN_VERSION_1_1) => {
+            let signed = claims.qwed.verifier_version.as_deref();
+            if signed.and_then(verifier_version_parts).is_none() {
+                return Err(rejected(
+                    "attestation does not say which QWED version decided it",
+                ));
+            }
+        }
+        _ => {
+            return Err(rejected(
+                "attestation is of a format this client does not know",
+            ))
+        }
     }
-    if claims
-        .nbf
-        .is_some_and(|nbf| now + leeway < i128::from(nbf) * NANOS)
-    {
-        return Err(rejected("attestation is not yet valid (nbf)"));
+    if let Some(minimum) = &options.min_verifier_version {
+        check_verifier_version(&claims, minimum)?;
+    }
+    if let Some(audience) = &options.audience {
+        check_audience(&claims, audience)?;
     }
     if claims.qwed.result.status != "VERIFIED" {
         return Err(rejected("attestation does not attest a VERIFIED result"));
@@ -432,13 +596,57 @@ impl KeyCache {
     }
 }
 
+/// Why attestation keys are not fetched from `base_url`, or `None` if they
+/// may be (#735). Keys fetched from a server are as good as the connection to
+/// it: over https that is the server's certificate; over plain http it is
+/// nothing, unless the server is this machine (`localhost` or a loopback
+/// address). The URL is read as the HTTP client reads it, so the host checked
+/// is the host asked. A URL that cannot be read, or of another scheme, is
+/// refused.
+pub fn key_fetch_refusal(base_url: &str) -> Option<&'static str> {
+    const REFUSAL: &str = "attestation keys are not fetched over plain http from a host that is not this machine: whoever controls the connection could serve their own. Pin the keys, or use https";
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return Some(REFUSAL);
+    };
+    let host = url.host_str().unwrap_or_default();
+    let allowed = match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" => is_this_machine(host),
+        _ => false,
+    };
+    if allowed {
+        None
+    } else {
+        Some(REFUSAL)
+    }
+}
+
+/// Whether `host`, as the URL gives it, is `localhost` or a loopback address.
+fn is_this_machine(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    bare == "localhost"
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 impl QWEDClient {
     async fn request_jwks(&self) -> Result<Jwks, AttestationError> {
         fn unavailable(error: impl std::fmt::Display) -> AttestationError {
             AttestationError::KeysUnavailable(error.to_string())
         }
+        // Not over plain http from another machine (#735): no request is
+        // made, and no option turns this off. Such a client pins its keys.
+        if let Some(refusal) = key_fetch_refusal(&self.base_url) {
+            return Err(unavailable(refusal));
+        }
+        // The key client follows no redirects: one from an allowed server
+        // could lead to plain http on another machine.
         let response = self
-            .client
+            .key_client
             .get(format!("{}{}", self.base_url, JWKS_PATH))
             .send()
             .await
@@ -473,6 +681,10 @@ impl QWEDClient {
     /// age (or when `refresh`). Fresh keys are returned without waiting for a
     /// fetch in flight.
     async fn cached_jwks(&self, refresh: bool) -> Result<Arc<Jwks>, AttestationError> {
+        // Pinned keys are the keys: never fetched, refresh or not (#735).
+        if let Some(pinned) = &self.pinned_jwks {
+            return Ok(Arc::clone(pinned));
+        }
         if !refresh {
             if let Some(jwks) = self.jwks.state().fresh() {
                 return Ok(jwks);
@@ -512,6 +724,10 @@ impl QWEDClient {
         &self,
         used: &Arc<Jwks>,
     ) -> Result<Option<Arc<Jwks>>, AttestationError> {
+        // With pinned keys there are no others to try.
+        if self.pinned_jwks.is_some() {
+            return Ok(None);
+        }
         let _fetching = self.jwks.fetch.lock().await;
         {
             let cache = self.jwks.state();

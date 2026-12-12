@@ -5,6 +5,7 @@ engines must never return VERIFIED from heuristic/model fallback paths.
 from types import SimpleNamespace
 
 from qwed_new.core.image_verifier import ImageVerifier
+from tests.image_fixtures import png
 from qwed_new.core.graph_fact_verifier import GraphFactVerifier
 from qwed_new.core.reasoning_verifier import ReasoningVerifier
 from qwed_new.core.consensus_verifier import ConsensusVerifier, EngineResult, SECURE_EXECUTION_REQUIRED
@@ -56,10 +57,8 @@ class TestImageVerifierAdvisoryOnly:
 
     def test_deterministic_size_match_verified(self):
         """Deterministic dimension match → VERIFIED with proof_ref."""
-        png_header = b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\x00IHDR'
-        w, h = 100, 200
-        header = png_header + w.to_bytes(4, 'big') + h.to_bytes(4, 'big')
-        result = self.verifier.verify_image(header + b'A' * 100, "100x200")
+        header = png(100, 200)
+        result = self.verifier.verify_image(header, "100x200")
         assert result.is_verified
         assert result.proof_ref is not None
 
@@ -243,7 +242,7 @@ class TestConsensusVerifierAdvisoryOnly:
         assert consensus["diagnostic_status"] == "UNVERIFIABLE"
 
     def test_verified_without_blocked(self):
-        """All VERIFIED (unanimous) → consensus VERIFIED with agreement."""
+        """All VERIFIED (unanimous) → UNVERIFIABLE: consensus is advisory (#633)."""
         results = [
             EngineResult(
                 engine_name="SymPy", method="math", result=4,
@@ -257,7 +256,9 @@ class TestConsensusVerifierAdvisoryOnly:
             ),
         ]
         consensus = self.verifier._calculate_consensus(results)
-        assert consensus["diagnostic_status"] == "VERIFIED"
+        assert consensus["diagnostic_status"] == "UNVERIFIABLE"
+        assert consensus["status"] == "unanimous"
+        assert consensus.get("proof_ref") is None
 
     def test_majority_consensus_unverifiable(self):
         """Majority agreement → consensus UNVERIFIABLE (not unanimous)."""
@@ -272,8 +273,9 @@ class TestConsensusVerifierAdvisoryOnly:
                 confidence=0.99, latency_ms=10, success=True,
                 status="VERIFIED",
             ),
+            # Not Z3: a claim engine does not vote on the answer (#659).
             EngineResult(
-                engine_name="Z3", method="logic", result=4,
+                engine_name="Stats", method="statistical_analysis", result=4,
                 confidence=0.995, latency_ms=10, success=True,
                 status="VERIFIED",
             ),
@@ -295,8 +297,9 @@ class TestConsensusVerifierAdvisoryOnly:
                 confidence=0.99, latency_ms=10, success=True,
                 status="VERIFIED",
             ),
+            # Not Z3: a claim engine does not vote on the answer (#659).
             EngineResult(
-                engine_name="Z3", method="logic", result=6,
+                engine_name="Stats", method="statistical_analysis", result=6,
                 confidence=0.995, latency_ms=10, success=True,
                 status="VERIFIED",
             ),
@@ -331,28 +334,24 @@ class TestConsensusVerifierAdvisoryOnly:
         assert consensus["diagnostic_status"] == "BLOCKED"
         assert consensus["status"] == "no_independent_verification"
 
-    def test_verified_evidence_answer_none_stays_null_and_type_differs(self):
-        """Verified consensus evidence: answer None→null, repr carries type info (#266)."""
+    def test_agreement_has_no_evidence_and_keeps_the_answer(self):
+        """Engines that agree are advisory (#633): no evidence or proof_ref,
+        whatever the answer, and the answer is kept as it is: None stays
+        None, and a Decimal stays a Decimal (#266)."""
         from decimal import Decimal
 
         verifier = ConsensusVerifier(enable_circuit_breaker=False)
 
-        none_result = verifier._calculate_consensus([
-            EngineResult("Logic", "logic", None, 1.0, 1.0, True, status="VERIFIED"),
-            EngineResult("Math", "symbolic_math", None, 1.0, 1.0, True, status="VERIFIED"),
-        ])
-        assert none_result["verified_evidence"]["answer"] is None
-
-        typed_result = verifier._calculate_consensus([
-            EngineResult("Logic", "logic", Decimal("1.0"), 1.0, 1.0, True, status="VERIFIED"),
-            EngineResult("Math", "symbolic_math", Decimal("1.0"), 1.0, 1.0, True, status="VERIFIED"),
-        ])
-        float_result = verifier._calculate_consensus([
-            EngineResult("Logic", "logic", 1.0, 1.0, 1.0, True, status="VERIFIED"),
-            EngineResult("Math", "symbolic_math", 1.0, 1.0, 1.0, True, status="VERIFIED"),
-        ])
-
-        assert typed_result["verified_evidence"]["answer"] != float_result["verified_evidence"]["answer"]
+        for answer in (None, Decimal("1.0"), 1.0):
+            consensus = verifier._calculate_consensus([
+                EngineResult("Logic", "logic", answer, 1.0, 1.0, True, status="VERIFIED"),
+                EngineResult("Math", "symbolic_math", answer, 1.0, 1.0, True, status="VERIFIED"),
+            ])
+            assert consensus["diagnostic_status"] == "UNVERIFIABLE"
+            assert consensus["status"] == "unanimous"
+            assert "verified_evidence" not in consensus
+            assert "proof_ref" not in consensus
+            assert consensus["answer"] is answer
 
 
 # ========================================================================
@@ -366,21 +365,17 @@ class TestImageVerifierEdgeCases:
 
     def test_deterministic_refutation_blocked(self):
         """Dimension mismatch → BLOCKED (not VERIFIED)."""
-        png_header = b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\x00IHDR'
-        w, h = 100, 200
-        header = png_header + w.to_bytes(4, 'big') + h.to_bytes(4, 'big')
+        header = png(100, 200)
         # Claim 800x600 but actual is 100x200
-        result = self.verifier.verify_image(header + b'A' * 100, "800x600")
+        result = self.verifier.verify_image(header, "800x600")
         assert not result.is_verified
         assert result.status.value == "BLOCKED"
         assert result.constraint_id == "image_verifier.deterministic_refuted"
 
     def test_image_width_refutation_blocked(self):
         """Width mismatch → BLOCKED."""
-        png_header = b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\x00IHDR'
-        w, h = 100, 200
-        header = png_header + w.to_bytes(4, 'big') + h.to_bytes(4, 'big')
-        result = self.verifier.verify_image(header + b'A' * 100, "width is 999")
+        header = png(100, 200)
+        result = self.verifier.verify_image(header, "width is 999")
         assert not result.is_verified
         assert result.status.value == "BLOCKED"
 
@@ -687,8 +682,7 @@ class TestImageBatchVerifierDiagnosticResult:
     def test_empty_batch_fails_closed(self):
         # Pass a valid image so the BLOCKED status is provably caused by the
         # empty claims list alone, not by an empty/invalid image.
-        png_header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00IHDR"
-        img = png_header + (100).to_bytes(4, "big") + (200).to_bytes(4, "big") + b"A" * 100
+        img = png(100, 200)
         result = self.verifier.verify_batch(img, [])
         assert result.status.value == "BLOCKED"
         assert result.constraint_id == "image_verifier.empty_batch"
@@ -697,8 +691,7 @@ class TestImageBatchVerifierDiagnosticResult:
 
     def test_all_deterministic_verified_batch_verified(self):
         """Deterministic size claims → batch VERIFIED with proof_ref."""
-        png_header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00IHDR"
-        img = png_header + (100).to_bytes(4, "big") + (200).to_bytes(4, "big") + b"A" * 100
+        img = png(100, 200)
         result = self.verifier.verify_batch(img, ["100x200"])
         assert result.status.value == "VERIFIED"
         assert result.proof_ref is not None
@@ -706,10 +699,8 @@ class TestImageBatchVerifierDiagnosticResult:
 
     def test_batch_proof_binds_image_and_claims(self):
         """The batch proof must change when the image bytes or claim text change."""
-        png_header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00IHDR"
-        dims = (100).to_bytes(4, "big") + (200).to_bytes(4, "big")
-        img_a = png_header + dims + b"A" * 100
-        img_b = png_header + dims + b"B" * 100
+        img_a = png(100, 200, text=b"A" * 100)
+        img_b = png(100, 200, text=b"B" * 100)
 
         proof_a = self.verifier.verify_batch(img_a, ["100x200"]).proof_ref
         proof_b = self.verifier.verify_batch(img_b, ["100x200"]).proof_ref
@@ -727,8 +718,7 @@ class TestImageBatchVerifierDiagnosticResult:
         assert result.developer_fields["summary"]["unverifiable"] == 1
 
     def test_result_items_carry_claim(self):
-        png_header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x00IHDR"
-        img = png_header + (100).to_bytes(4, "big") + (200).to_bytes(4, "big") + b"A" * 100
+        img = png(100, 200)
         result = self.verifier.verify_batch(img, ["100x200"])
         items = result.developer_fields["results"]
         assert items[0]["claim"] == "100x200"

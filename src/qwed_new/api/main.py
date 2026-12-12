@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from typing import Optional, Annotated
 from sqlmodel import Session, select
 from datetime import datetime, timezone
@@ -31,6 +31,7 @@ from qwed_new.core.math_identity import math_parse_error_result
 from qwed_new.core.math_worker import run_math_async
 from qwed_new.core.safe_parser import SafeParserError
 from qwed_new.api.verification_context_routes import router as verification_context_router
+from qwed_new.core.reverification import CODE_VERIFY_TIMEOUT_SECONDS
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -38,8 +39,13 @@ logger = logging.getLogger(__name__)
 INTERNAL_VERIFICATION_ERROR = "Internal verification error"
 INTERNAL_PROCESSING_ERROR = "Internal processing error"
 
-from qwed_new.core.control_plane import ControlPlane, natural_language_admission
-from qwed_new.core.route_diagnostics import guard_diagnostic, logic_diagnostic, natural_language_diagnostic
+from qwed_new.core.control_plane import _PROVIDER_CALL_TIMEOUT_SECONDS, ControlPlane, natural_language_admission
+from qwed_new.core.route_diagnostics import (
+    guard_diagnostic,
+    logic_diagnostic,
+    natural_language_diagnostic,
+    raw_llm_output_of,
+)
 from qwed_new.core.trust import AdmissionRule, attest_and_enforce
 from qwed_new.core.tenant_context import get_current_tenant, TenantContext
 from qwed_new.core.database import create_db_and_tables, get_session
@@ -47,7 +53,6 @@ from qwed_new.core.audit_logger import get_audit_logger
 from qwed_new.core.attestation import get_attestation_service
 from qwed_new.core.models import VerificationLog, ApiKey, User, Organization
 from qwed_new.core.rate_limiter import check_rate_limit
-from qwed_new.core.json_bounding import bound_json_value
 
 # Import auth router
 from qwed_new.auth import auth_router
@@ -67,7 +72,7 @@ TenantDependency = Annotated[TenantContext, Depends(get_current_tenant)]
 SessionDependency = Annotated[Session, Depends(get_session)]
 AgentTokenHeader = Annotated[str, Header(...)]
 
-APP_VERSION = "10.0.0"
+APP_VERSION = "16.0.0"
 
 app = FastAPI(
     title="QWED API",
@@ -242,9 +247,11 @@ class _BodySizeLimitMiddleware:
 # memory-bound on input size, so the upload is read under this cap and the
 # excess rejected (413) before any parse work starts.
 # Wall-clock bound for a single code verification run on the event loop (#445).
-_CODE_VERIFY_TIMEOUT_SECONDS = float(os.environ.get("QWED_CODE_VERIFY_TIMEOUT", "10"))
-# Wall-clock bound for a blocking provider (LLM) call run off the loop (#390).
-_PROVIDER_CALL_TIMEOUT_SECONDS = float(os.environ.get("QWED_PROVIDER_TIMEOUT", "30"))
+# Read in core.reverification, which bounds a re-run of the code engine by it too.
+_CODE_VERIFY_TIMEOUT_SECONDS = CODE_VERIFY_TIMEOUT_SECONDS
+# The wall-clock bound for a blocking provider (LLM) call run off the loop
+# (#390), _PROVIDER_CALL_TIMEOUT_SECONDS, is the control plane's, imported
+# above, so QWED_PROVIDER_TIMEOUT is read and checked in one place (#519).
 _MAX_STATS_UPLOAD_BYTES = 10_000_000
 # #353 (CodeAnt on PR #354): the byte cap bounds transfer, not the expanded
 # in-memory frame — bound rows x columns after the parse as well.
@@ -273,6 +280,14 @@ _VERIFY_JSON_PATHS = (
     "/verify/consensus", "/verify/batch",
 )
 _BODY_LIMITS = dict.fromkeys(_VERIFY_JSON_PATHS, _JSON_BODY_LIMIT_BYTES)
+# from-diagnostic runs the maths, code or SQL engine again on its statement
+# (#733), so its body is capped too. It carries what a /verify request does
+# and, beside it, the diagnostic and its token: headroom for those, so an
+# answer to a request at the /verify cap can still be sent here. The
+# statement and the engine's inputs are held to the /verify cap themselves
+# (core.reverification.MAX_ENGINE_REQUEST_CHARS).
+_FROM_DIAGNOSTIC_BODY_LIMIT_BYTES = _JSON_BODY_LIMIT_BYTES + 65_536
+_BODY_LIMITS["/verification-context/from-diagnostic"] = _FROM_DIAGNOSTIC_BODY_LIMIT_BYTES
 _BODY_LIMITS["/verify/stats"] = _STATS_BODY_LIMIT_BYTES
 _BODY_LIMITS["/verify/image"] = _IMAGE_BODY_LIMIT_BYTES
 
@@ -385,9 +400,13 @@ def _enforce_trust(
     query: str,
     *,
     engine: str,
+    organization_id: int,
     admission: AdmissionRule | None = None,
 ) -> DiagnosticResult:
     """Sign a VERIFIED result and enforce its attestation as mandatory (#320).
+
+    ``organization_id`` is required: the token names the organisation whose
+    request this answers as its audience (#734).
 
     Callers must use the returned DiagnosticResult for audit logging and
     response construction: a VERIFIED result whose attestation cannot be
@@ -395,7 +414,9 @@ def _enforce_trust(
     A route that decides an admission passes its rule, so the token signs the
     admission the route returns (#321).
     """
-    return attest_and_enforce(dr, engine=engine, query=query, admission=admission)
+    return attest_and_enforce(
+        dr, engine=engine, query=query, admission=admission, organization_id=organization_id,
+    )
 
 
 _merge_response = merge_diagnostic_result  # shared merge helper (#271)
@@ -436,6 +457,9 @@ def _safe_commit_log(log):
             domain=log.domain,
             raw_llm_output=log.raw_llm_output,
             admission=log.admission,
+            # The route's full pre-image; the logger stores it up to its
+            # bound and its length either way (#578).
+            proof_evidence=log.proof_evidence,
         )
     except Exception as exc:
         logger.error("Audit persistence failed: %s", type(exc).__name__)
@@ -510,63 +534,11 @@ def get_optional_api_key_record(
     return api_key
 
 
-# #339: VerificationLog.result snapshots the full DiagnosticResult dict. The
-# amplifier path is capped at its source (stats_verifier caps observed_result),
-# this is the audit-trail backstop so no endpoint can persist an unbounded
-# serialized result row.
-_MAX_LOG_RESULT_CHARS = 64_000
-_MAX_LOG_RESULT_STRING_CHARS = 1_000
-# Aggregate traversal budget (Greptile P1 on PR #351): stop cloning the
-# structure once enough bounded content has been retained, so a request
-# with very many small values cannot drive unbounded traversal on the
-# event loop. The bounding traversal itself lives in
-# qwed_new.core.json_bounding, shared with stats_verifier (Sonar: the two
-# copies had already diverged).
-_LOG_BOUND_BUDGET_CHARS = 2 * _MAX_LOG_RESULT_CHARS
-
-
-
-
-def _cap_log_result(result_dict) -> str:
-    """Serialize a DiagnosticResult dict for VerificationLog.result, capped.
-
-    The audit integrity verifier decodes this field with json.loads
-    (audit_logger._decode_result_payload — malformed payloads raise
-    SecurityError), so both paths must emit VALID JSON, not Python repr.
-    Serialization is streamed and aggregate-bounded (see
-    qwed_new.core.json_bounding) so an oversized dict never materializes in
-    memory, and the fallback stays strictly inside the cap: the envelope
-    length is reserved before slicing, the preview is sanitized of
-    non-printable and JSON-escapable characters, and ensure_ascii=False keeps
-    printable non-ASCII at 1 char each (CodeRabbit on PR #351).
-    """
-    parts = []
-    total = 0
-    try:
-        bounded = bound_json_value(
-            result_dict,
-            max_string_chars=_MAX_LOG_RESULT_STRING_CHARS,
-            budget_chars=_LOG_BOUND_BUDGET_CHARS,
-            string_marker="...[truncated]",
-            budget_marker="...audit truncated",
-        )
-        for chunk in json.JSONEncoder(default=str).iterencode(bounded):
-            parts.append(chunk)
-            total += len(chunk)
-            if total > _MAX_LOG_RESULT_CHARS:
-                break
-    except (TypeError, ValueError, RecursionError):
-        return json.dumps({"truncated": True, "unserializable": True})
-    if total <= _MAX_LOG_RESULT_CHARS:
-        return "".join(parts)
-    envelope = json.dumps({"truncated": True, "preview": ""})
-    preview = "".join(parts)[:(_MAX_LOG_RESULT_CHARS - len(envelope))]
-    # strip control characters AND JSON-escapable characters: with both gone,
-    # ensure_ascii=False encodes the preview exactly 1 char per char, so the
-    # stored payload is envelope + preview <= _MAX_LOG_RESULT_CHARS
-    preview = "".join(ch if ch.isprintable() else "?" for ch in preview)
-    preview = preview.replace("\\", "?").replace('"', "'")
-    return json.dumps({"truncated": True, "preview": preview}, ensure_ascii=False)
+# #339, #578: the result a row stores, bounded (core/audit_result.py).
+from qwed_new.core.audit_result import (  # noqa: E402
+    MAX_LOG_RESULT_CHARS as _MAX_LOG_RESULT_CHARS,
+    cap_log_result as _cap_log_result,
+)
 
 
 _METRICS_OPERATOR_ENV_VAR = "QWED_METRICS_OPERATOR_USER_IDS"
@@ -646,8 +618,11 @@ async def verify_natural_language(
 
     if dr is None:
         dr = _natural_language_diagnostic(result)
+    # Read before the trust step, which may replace the verdict (#578).
+    raw_llm_output = dr.raw_llm_output
     dr = _enforce_trust(
-        dr, query=request.query, engine="natural_language", admission=natural_language_admission
+        dr, query=request.query, engine="natural_language", admission=natural_language_admission,
+        organization_id=tenant.organization_id,
     )
     # The verdict covers the LLM's translated expression, not the user's
     # question, so it is never admitted for the question while the
@@ -660,11 +635,13 @@ async def verify_natural_language(
         user_id=tenant.user_id if hasattr(tenant, 'user_id') else None,
         query=request.query,
         result=_cap_log_result(dr.to_dict()),
+        proof_evidence=dr.proof_evidence,
         # The log row is keyed by the user's question, which is only
         # verified when it is admitted.
         is_verified=admission is AdmissionDecision.ADMIT,
         domain="NATURAL_LANGUAGE",  # #520: its own domain, not MATH
         admission=admission.value,  # #307: as returned
+        raw_llm_output=raw_llm_output,  # #578: the model's translation
     )
     _safe_commit_log(log)
 
@@ -684,16 +661,20 @@ def _logic_route_response(dr: DiagnosticResult, query: str, organization_id) -> 
     question, so it is admitted only once that translation is verified, as on
     /verify/natural_language (#320). The verdict stays as produced.
     """
-    dr = _enforce_trust(dr, query=query, engine="logic", admission=natural_language_admission)
+    # Read before the trust step, which may replace the verdict (#578).
+    raw_llm_output = dr.raw_llm_output
+    dr = _enforce_trust(dr, query=query, engine="logic", organization_id=organization_id, admission=natural_language_admission)
     admission = natural_language_admission(dr)
     log = VerificationLog(
         organization_id=organization_id,
         query=query,
         result=_cap_log_result(dr.to_dict()),
+        proof_evidence=dr.proof_evidence,
         # The row is keyed by the question, which is verified only when admitted.
         is_verified=admission is AdmissionDecision.ADMIT,
         domain="LOGIC",
         admission=admission.value,
+        raw_llm_output=raw_llm_output,
     )
     _safe_commit_log(log)
     response = _merge_response(dr)
@@ -734,8 +715,15 @@ async def verify_logic(
         )
         dr = DiagnosticResult.blocked(
             INTERNAL_VERIFICATION_ERROR,
-            {"constraint_id": "api.logic.execution_error", "provider_used": provider_used},
+            {
+                "constraint_id": "api.logic.execution_error",
+                "provider_used": provider_used,
+                "translation_model": result.get("translation_model") if isinstance(result, dict) else None,
+            },
         )
+        # The model's translation, where it returned one, still goes to the
+        # audit row (#578).
+        dr = dr.with_audit_record(raw_llm_output_of(result))
         return _logic_route_response(dr, request.query, tenant.organization_id)
 
 # #353 (CodeAnt + CodeRabbit on PR #354): the byte cap bounds TRANSFER,
@@ -850,7 +838,9 @@ async def verify_stats(
         verifier = StatsVerifier()
 
         dr = await asyncio.to_thread(verifier.verify_stats, query, df, None)
-        dr = _enforce_trust(dr, query=query, engine="stats")
+        # Read before the trust step, which may replace the verdict (#578).
+        raw_llm_output = dr.raw_llm_output
+        dr = _enforce_trust(dr, query=query, engine="stats", organization_id=tenant.organization_id)
 
         # Fail-closed audit semantics (P1 #297): never log a BLOCKED / non-
         # authoritative result as verified. claim_verified (#577) needs a
@@ -861,8 +851,10 @@ async def verify_stats(
             organization_id=tenant.organization_id,
             query=query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
-            domain="STATS"
+            domain="STATS",
+            raw_llm_output=raw_llm_output,
         )
         _safe_commit_log(log)
 
@@ -876,11 +868,12 @@ async def verify_stats(
             INTERNAL_PROCESSING_ERROR,
             {"constraint_id": "api.stats.execution_error"},
         )
-        dr = _enforce_trust(dr, query=query, engine="stats")
+        dr = _enforce_trust(dr, query=query, engine="stats", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="STATS"
         )
@@ -928,8 +921,11 @@ async def verify_fact(
         except asyncio.TimeoutError:
             raise HTTPException(status_code=503, detail="Fact verification timed out.") from None
 
+        raw_llm_output = None
         if isinstance(result, DiagnosticResult):
             dr = result
+            # The model's advisory, for the audit row (#578).
+            raw_llm_output = result.raw_llm_output
         elif hasattr(result, "to_dict") and hasattr(result, "is_verified"):
             verdict = result.verdict if hasattr(result, "verdict") else "UNKNOWN"
             dr = DiagnosticResult.verified(
@@ -945,14 +941,16 @@ async def verify_fact(
                 "Fact verification inconclusive",
                 developer_fields={"result": str(result)},
             )
-        dr = _enforce_trust(dr, query=claim, engine="fact")
+        dr = _enforce_trust(dr, query=claim, engine="fact", organization_id=tenant.organization_id)
 
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=claim,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
-            domain="FACT"
+            domain="FACT",
+            raw_llm_output=raw_llm_output,
         )
         _safe_commit_log(log)
 
@@ -966,11 +964,12 @@ async def verify_fact(
             INTERNAL_VERIFICATION_ERROR,
             {"constraint_id": "api.fact.execution_error", "verdict": "ERROR"},
         )
-        dr = _enforce_trust(dr, query=claim, engine="fact")
+        dr = _enforce_trust(dr, query=claim, engine="fact", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=claim,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="FACT"
         )
@@ -1015,13 +1014,16 @@ async def verify_code(
         # AdmissionDecision rather than letting authority-only consumers treat
         # proof_ref as "safe to execute".
         dr = result
-        dr = _enforce_trust(dr, query=code, engine="code", admission=admission_decision)
+        dr = _enforce_trust(dr, query=code, engine="code", organization_id=tenant.organization_id, admission=admission_decision)
         admission = admission_decision(dr)
 
         log = VerificationLog(
             organization_id=tenant.organization_id,
-            query=code[:200],
+            # The whole code, as every other route stores its statement:
+            # the proof_ref and the token bind all of it (#578).
+            query=code,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="CODE",
             admission=admission.value,  # #307: as returned
@@ -1040,11 +1042,12 @@ async def verify_code(
             INTERNAL_VERIFICATION_ERROR,
             {"constraint_id": "api.code.execution_error", "is_safe": False},
         )
-        dr = _enforce_trust(dr, query=code, engine="code", admission=admission_decision)
+        dr = _enforce_trust(dr, query=code, engine="code", organization_id=tenant.organization_id, admission=admission_decision)
         log = VerificationLog(
             organization_id=tenant.organization_id,
-            query=(code or "")[:200],
+            query=code or "",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="CODE",
             admission=admission_decision(dr).value,  # #307: as returned
@@ -1081,7 +1084,7 @@ async def verify_math(
         if float_advisory is not None:
             dr.developer_fields.setdefault("advisory_checks", []).append(float_advisory)
 
-        dr = _enforce_trust(dr, query=expression, engine="math", admission=admission_decision)
+        dr = _enforce_trust(dr, query=expression, engine="math", organization_id=tenant.organization_id, admission=admission_decision)
         # A proven-false identity is VERIFIED too, so the verdict alone is
         # not "safe to use": expose admission separately (QWED #15).
         admission = admission_decision(dr)
@@ -1090,6 +1093,7 @@ async def verify_math(
             organization_id=tenant.organization_id,
             query=expression,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="MATH",
             admission=admission.value,  # #307: as returned
@@ -1113,11 +1117,12 @@ async def verify_math(
                 INTERNAL_VERIFICATION_ERROR,
                 {"constraint_id": "api.math.execution_error"},
             )
-        dr = _enforce_trust(dr, query=expression, engine="math", admission=admission_decision)
+        dr = _enforce_trust(dr, query=expression, engine="math", organization_id=tenant.organization_id, admission=admission_decision)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=expression,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="MATH",
             admission=admission_decision(dr).value,  # #307: as returned
@@ -1159,13 +1164,14 @@ async def verify_sql(
         # SQL must never be admitted, so we expose an explicit AdmissionDecision rather
         # than letting authority-only consumers treat proof_ref as "safe to execute".
         dr = result
-        dr = _enforce_trust(dr, query=query, engine="sql", admission=admission_decision)
+        dr = _enforce_trust(dr, query=query, engine="sql", organization_id=tenant.organization_id, admission=admission_decision)
         admission = admission_decision(dr)
 
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="SQL",
             admission=admission.value,  # #307: as returned
@@ -1184,11 +1190,12 @@ async def verify_sql(
             INTERNAL_VERIFICATION_ERROR,
             {"constraint_id": "api.sql.execution_error", "is_valid": False},
         )
-        dr = _enforce_trust(dr, query=query, engine="sql", admission=admission_decision)
+        dr = _enforce_trust(dr, query=query, engine="sql", organization_id=tenant.organization_id, admission=admission_decision)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="SQL",
             admission=admission_decision(dr).value,  # #307: as returned
@@ -1235,15 +1242,18 @@ async def verify_image(
         
         # Verify claim against image
         verifier = ImageVerifier(use_vlm_fallback=False)
-        result = verifier.verify_image(image_bytes, claim)
+        # Walked off the event loop, as /verify/stats and /verify/code run
+        # their checks: a crafted image takes up to a second (GHSA-vch3).
+        result = await asyncio.to_thread(verifier.verify_image, image_bytes, claim)
 
         dr = result
-        dr = _enforce_trust(dr, query=claim, engine="image")
+        dr = _enforce_trust(dr, query=claim, engine="image", organization_id=tenant.organization_id)
 
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"Image claim: {claim}",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="IMAGE"
         )
@@ -1259,11 +1269,12 @@ async def verify_image(
             INTERNAL_PROCESSING_ERROR,
             {"constraint_id": "api.image.execution_error", "verdict": "INCONCLUSIVE", "confidence": 0.0},
         )
-        dr = _enforce_trust(dr, query=claim, engine="image")
+        dr = _enforce_trust(dr, query=claim, engine="image", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"Image claim: {claim}",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="IMAGE"
         )
@@ -1335,11 +1346,12 @@ async def verify_rag(
                 "RAG configuration error",
                 developer_fields={"constraint_id": "api.rag.config_error"},
             )
-            dr = _enforce_trust(dr, query=request.target_document_id, engine="rag")
+            dr = _enforce_trust(dr, query=request.target_document_id, engine="rag", organization_id=tenant.organization_id)
             log = VerificationLog(
                 organization_id=tenant.organization_id,
                 query=f"RAG Document Verify: {request.target_document_id}",
                 result=_cap_log_result(dr.to_dict()),
+                proof_evidence=dr.proof_evidence,
                 is_verified=False,
                 domain="RAG"
             )
@@ -1353,12 +1365,13 @@ async def verify_rag(
             passed="The RAG label and threshold check passed, but the request supplies both the labels and the threshold, so this is not verified",
             failed="RAG context mismatch detected",
         )
-        dr = _enforce_trust(dr, query=request.target_document_id, engine="rag")
+        dr = _enforce_trust(dr, query=request.target_document_id, engine="rag", organization_id=tenant.organization_id)
 
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"RAG Document Verify: {request.target_document_id}",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="RAG"
         )
@@ -1375,11 +1388,12 @@ async def verify_rag(
             INTERNAL_PROCESSING_ERROR,
             {"constraint_id": "api.rag.execution_error"},
         )
-        dr = _enforce_trust(dr, query=doc_id, engine="rag")
+        dr = _enforce_trust(dr, query=doc_id, engine="rag", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"RAG Document Verify: {doc_id}",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="RAG"
         )
@@ -1434,12 +1448,13 @@ async def verify_process(
             passed="The trace has the expected markers, but keyword matching does not verify the reasoning",
             failed="Process verification did not pass",
         )
-        dr = _enforce_trust(dr, query=request.trace, engine="process")
+        dr = _enforce_trust(dr, query=request.trace, engine="process", organization_id=tenant.organization_id)
             
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"Process Verification ({request.mode})",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
             domain="PROCESS"
         )
@@ -1455,11 +1470,12 @@ async def verify_process(
             INTERNAL_PROCESSING_ERROR,
             {"constraint_id": "api.process.execution_error"},
         )
-        dr = _enforce_trust(dr, query=request.trace, engine="process")
+        dr = _enforce_trust(dr, query=request.trace, engine="process", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=f"Process Verification ({request.mode})",
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=False,
             domain="PROCESS"
         )
@@ -1633,17 +1649,31 @@ async def get_tenant_logs(
 # AGENTIC AI ENDPOINTS (Phase 2)
 # ============================================================
 
-from qwed_new.core.agent_registry import agent_registry
+from qwed_new.core.agent_registry import agent_registry, registration_error
 from qwed_new.core.agent_models import Agent
 from qwed_new.core.tool_approval import tool_approval
+from qwed_new.api.admin_auth import AdminContext, require_admin_role
 import json
+
+# Registering an agent needs an owner or an admin, as the other agent routes
+# do (GHSA-hg68-hg59-ph4v).
+_AGENT_REGISTRAR = Depends(require_admin_role(["owner", "admin"], allow_session=True))
+
 
 class AgentRegistrationRequest(BaseModel):
     name: str
     agent_type: str = "autonomous"
     description: Optional[str] = None
-    permissions: Optional[list] = None
+    permissions: Optional[list[str]] = None
     max_cost_per_day: float = 100.0
+
+    @model_validator(mode="after")
+    def _known_and_bounded(self) -> "AgentRegistrationRequest":
+        # Known permission names, each once, and a bounded daily budget.
+        error = registration_error(self.permissions, self.max_cost_per_day)
+        if error:
+            raise ValueError(error)
+        return self
 
 class AgentVerifyRequest(BaseModel):
     query: str
@@ -1730,26 +1760,33 @@ async def _process_agent_verification(agent: Agent, request: AgentVerifyRequest)
 
 @app.post(
     "/agents/register",
-    responses={500: {"description": "Agent registration failed due to an internal error"}},
+    responses={
+        401: {"description": "No API key or session, or one that is not valid."},
+        403: {"description": "The caller is not an owner or an admin of the organisation."},
+        422: {"description": "An unknown or repeated permission, or a daily budget outside the bound."},
+        500: {"description": "Agent registration failed due to an internal error"},
+    },
 )
 async def register_agent(
     request: AgentRegistrationRequest,
-    tenant: TenantContext = Depends(get_current_tenant),
+    admin: AdminContext = _AGENT_REGISTRAR,
     session: Session = Depends(get_session)
 ):
     """
-    Register a new AI agent with QWED.
-    Returns agent details and authentication token.
+    Register a new AI agent with QWED, for an owner or an admin of the
+    organisation (API key or signed-in session); the agent records who
+    registered it. Returns agent details and authentication token.
     """
     try:
         agent, agent_token = agent_registry.register_agent(
             session=session,
-            organization_id=tenant.organization_id,
+            organization_id=admin.organization_id,
             name=request.name,
             agent_type=request.agent_type,
             description=request.description,
             permissions=request.permissions or [],
-            max_cost_per_day=request.max_cost_per_day
+            max_cost_per_day=request.max_cost_per_day,
+            created_by_user_id=admin.user.id,
         )
         
         return {
@@ -1798,11 +1835,15 @@ async def agent_verify(
     # The same row /verify/natural_language writes, plus the agent id.
     # AgentActivity is neither chained nor signed, so it is not the audit
     # record (#477).
+    dr = _natural_language_diagnostic(result)
+    # Read before the trust step, which may replace the verdict (#578).
+    raw_llm_output = dr.raw_llm_output
     dr = _enforce_trust(
-        _natural_language_diagnostic(result),
+        dr,
         query=request.query,
         engine="natural_language",
         admission=natural_language_admission,
+        organization_id=agent.organization_id,
     )
     admission = natural_language_admission(dr)
     await asyncio.to_thread(_safe_commit_log, VerificationLog(
@@ -1810,9 +1851,11 @@ async def agent_verify(
         user_id=None,
         query=request.query,
         result=_cap_log_result({**dr.to_dict(), "agent_id": agent_id}),
+        proof_evidence=dr.proof_evidence,
         is_verified=admission is AdmissionDecision.ADMIT,
         domain="NATURAL_LANGUAGE",  # #520
         admission=admission.value,  # #307
+        raw_llm_output=raw_llm_output,  # #578
     ))
     # The enforced verdict with its admission, as /verify/natural_language
     # returns: not the control plane's raw dict, which a failed attestation
@@ -1912,19 +1955,38 @@ async def agent_tool_call(
 # ENHANCED VERIFICATION ENDPOINTS (Phase 2B)
 # ============================================================
 
-from qwed_new.core.consensus_verifier import NO_INDEPENDENT_VERIFICATION, consensus_verifier, VerificationMode
+from qwed_new.core.consensus_verifier import (
+    NO_INDEPENDENT_VERIFICATION,
+    EngineResult,
+    VerificationMode,
+    advisory,
+    chain_record,
+    consensus_verifier,
+    stopped_diagnostic,
+)
 
 class ConsensusVerifyRequest(BaseModel):
     query: str
-    verification_mode: str = "single"  # "single", "high", "maximum"
+    # How many engines run: "single", "high", "maximum". Every mode is
+    # advisory only (#633).
+    verification_mode: str = "single"
     min_confidence: float = 0.95  # 0.0 to 1.0
 
 @app.post(
     "/verify/consensus",
+    # A confidence below the minimum and an unavailable secure execution
+    # runtime are answered 200, with the status in the body (see the
+    # description), not 422 or 503; 422 is FastAPI's request validation
+    # error (#633). Every error the route does return is listed here.
     responses={
         400: {"description": "Invalid verification mode."},
-        422: {"description": "Consensus confidence below requested minimum."},
-        503: {"description": "Secure execution runtime unavailable for required consensus depth."},
+        401: {"description": "API key invalid, inactive, expired or revoked."},
+        403: {"description": "Organisation inactive or missing."},
+        408: {"description": "Request body not received in time."},
+        413: {"description": "Request body over the size limit."},
+        429: {"description": "Rate limit exceeded; see Retry-After."},
+        500: {"description": "Audit record not stored, or an unexpected server error."},
+        503: {"description": "Server busy: too many requests in flight; retry shortly."},
     },
 )
 async def verify_with_consensus(
@@ -1933,15 +1995,40 @@ async def verify_with_consensus(
     session: Session = Depends(get_session)
 ):
     """
-    Multi-engine consensus verification.
-    
-    Verification modes:
-    - "single": Fast, single engine (default). One engine is not a
-      consensus, so an answer it verifies alone is BLOCKED (#320).
-    - "high": 2 engines for higher confidence
-    - "maximum": 3+ engines for critical domains (medical, financial)
-    
-    Returns detailed verification chain and confidence score.
+    Multi-engine consensus: advisory only (#633).
+
+    Every engine decides a model's translation of the question, so engines
+    that agree have not verified a claim. The result is UNVERIFIABLE or
+    BLOCKED, never VERIFIED, in every mode, carries ``advisory_only: true``,
+    and is never admitted. Use it as a signal for review, not as a
+    verification.
+
+    Modes (how many engines run):
+    - "single": SymPy alone (default). One engine is not a consensus, so an
+      answer it verifies alone is BLOCKED (#320).
+    - "high": SymPy and Python (Python's run is advisory).
+    - "maximum": adds Z3, which proves the claim of a logic translation from
+      its constraints (#659), and Stats for statistical questions.
+
+    Every consensus outcome is an answer (200), not an error. A secure
+    execution runtime that is unavailable, engines that are all blocked,
+    and a result only one engine verified are BLOCKED, whatever the
+    confidence: an answer one engine verified alone, or a claim Z3 proved
+    when no engine verified an answer (no ``final_answer`` then). A refused
+    question is BLOCKED, and no provider or a failed translation in every
+    engine UNVERIFIABLE, each with its cause (#519). Otherwise a confidence
+    below ``min_confidence`` is UNVERIFIABLE.
+
+    The errors are the request's or the service's: 400 for an unknown mode;
+    422 for a missing ``x-api-key`` header or a body that does not
+    validate; 401 for an API key that is invalid, inactive, expired or
+    revoked; 403 for an organisation that is inactive or missing; 408 when
+    the body is not received in time; 413 for a body over the limit; 429
+    when rate limited (with Retry-After); 503 when the server is busy; and
+    500 when the audit record cannot be stored, as no result is returned
+    without it, or on an unexpected server error.
+
+    Returns the engine chain and a confidence score.
     """
     check_rate_limit(tenant.api_key)
 
@@ -1966,69 +2053,78 @@ async def verify_with_consensus(
         mode=mode,
         timeout_seconds=30.0,
     )
+    # Each engine's translation, for every audit row below (#578).
+    raw_llm_output = chain_record(result.verification_chain)
 
     if result.agreement_status == "blocked_secure_execution":
         dr = DiagnosticResult.blocked(
             "Consensus verification: blocked — secure execution",
             developer_fields={"agreement_status": result.agreement_status, "confidence": result.confidence, "engines_used": result.engines_used},
         )
-        dr = _enforce_trust(dr, query=request.query, engine="consensus")
+        dr = _enforce_trust(advisory(dr), query=request.query, engine="consensus", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=request.query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
-            domain="CONSENSUS"
+            domain="CONSENSUS",
+            raw_llm_output=raw_llm_output,
         )
         _safe_commit_log(log)
-        return _merge_response(dr)
+        return _merge_response(dr) | {"meets_requirement": False}
 
-    # All engines blocked — preserve BLOCKED status (fail-closed)
-    if result.agreement_status == "blocked":
-        dr = DiagnosticResult.blocked(
-            "Consensus verification: all engines blocked",
-            developer_fields={"agreement_status": result.agreement_status, "confidence": result.confidence, "engines_used": result.engines_used},
-        )
-        dr = _enforce_trust(dr, query=request.query, engine="consensus")
+    # All engines blocked, or stopped for a named cause (#519: a refused
+    # question is BLOCKED, no provider or a failed translation UNVERIFIABLE).
+    stopped = stopped_diagnostic(result)
+    if stopped is not None:
+        dr = _enforce_trust(advisory(stopped), query=request.query, engine="consensus", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=request.query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
-            domain="CONSENSUS"
+            domain="CONSENSUS",
+            raw_llm_output=raw_llm_output,
         )
         _safe_commit_log(log)
-        return _merge_response(dr)
+        return _merge_response(dr) | {"meets_requirement": False}
 
-    # An answer one engine verified alone is BLOCKED, whatever the
-    # confidence (#320).
+    # A result only one engine verified (an answer, or Z3's claim with no
+    # answer) is BLOCKED, whatever the confidence (#320).
     if result.confidence < request.min_confidence and result.agreement_status != NO_INDEPENDENT_VERIFICATION:
         dr = DiagnosticResult.unverifiable(
             f"Confidence ({result.confidence:.1%}) below required minimum ({request.min_confidence:.1%})",
             developer_fields={"agreement_status": result.agreement_status, "confidence": result.confidence, "engines_used": result.engines_used, "min_confidence": request.min_confidence},
         )
-        dr = _enforce_trust(dr, query=request.query, engine="consensus")
+        dr = _enforce_trust(advisory(dr), query=request.query, engine="consensus", organization_id=tenant.organization_id)
         log = VerificationLog(
             organization_id=tenant.organization_id,
             query=request.query,
             result=_cap_log_result(dr.to_dict()),
+            proof_evidence=dr.proof_evidence,
             is_verified=claim_verified(dr),
-            domain="CONSENSUS"
+            domain="CONSENSUS",
+            raw_llm_output=raw_llm_output,
         )
         _safe_commit_log(log)
-        return _merge_response(dr)
+        return _merge_response(dr) | {"meets_requirement": False}
 
-    # Convert consensus result via its own to_diagnostic_result() method —
-    # it handles proof_ref, attestation evidence, and DiagnosticStatus mapping.
-    dr = result.to_diagnostic_result()
-    dr = _enforce_trust(dr, query=request.query, engine="consensus")
+    # Convert consensus result via its own to_diagnostic_result() method,
+    # which never returns VERIFIED; advisory() holds the route to that
+    # whatever verifier answered (#633).
+    dr = advisory(result.to_diagnostic_result())
+    dr = _enforce_trust(dr, query=request.query, engine="consensus", organization_id=tenant.organization_id)
 
     log = VerificationLog(
         organization_id=tenant.organization_id,
         query=request.query,
         result=_cap_log_result(dr.to_dict()),
+        proof_evidence=dr.proof_evidence,
         is_verified=claim_verified(dr),
-        domain="CONSENSUS"
+        domain="CONSENSUS",
+        raw_llm_output=raw_llm_output,
     )
     _safe_commit_log(log)
 
@@ -2047,6 +2143,9 @@ async def verify_with_consensus(
                 "latency_ms": round(r.latency_ms, 2),
                 "success": r.success,
                 "status": r.status,
+                # The provider and model whose translation this engine
+                # decided on, or none where it had none (#585).
+                **(r.provenance() if isinstance(r, EngineResult) else {}),
             }
             for r in result.verification_chain
         ],
@@ -2054,9 +2153,10 @@ async def verify_with_consensus(
         # TRUE only when the consensus is verified as claim_verified decides
         # it AND the confidence meets the threshold, never confidence alone
         # (#269). The SDK reads this as the result's is_verified, so it agrees
-        # with the attestation and the audit row (#577): a consensus is reached
-        # on the model's translation of the query (#585), and has no is_valid,
-        # so it does not meet the requirement.
+        # with the attestation and the audit row (#577). A consensus is
+        # advisory and never VERIFIED (#633), so this is always false, as on
+        # the early responses above; kept so clients that read it keep
+        # working.
         "meets_requirement": claim_verified(dr) and result.confidence >= request.min_confidence,
     }
     return _merge_response(dr) | response

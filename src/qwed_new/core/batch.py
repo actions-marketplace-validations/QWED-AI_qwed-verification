@@ -68,6 +68,11 @@ class BatchItem:
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     latency_ms: float = 0.0
+    # The model's translation behind the item's verdict, for its audit row
+    # only (#578): get_job_results does not return it.
+    raw_llm_output: Optional[str] = None
+    # The text the item's proof_ref hashes, for its audit row only (#578).
+    proof_evidence: Optional[str] = None
 
 
 @dataclass
@@ -220,6 +225,10 @@ class BatchVerificationService:
         async def process_item(item: BatchItem) -> None:
             async with semaphore:
                 start_time = time.time()
+                # A record left by an earlier run of this job is not this
+                # attempt's (#578).
+                item.raw_llm_output = None
+                item.proof_evidence = None
                 try:
                     # Bound each item so a stalled verification cannot keep the
                     # job active forever; the timeout is caught below and the
@@ -241,6 +250,10 @@ class BatchVerificationService:
                     item.latency_ms = (time.time() - start_time) * 1000
                 if audit is not None:
                     await self._audit_item(job, item, audit)
+                # The record is for the audit row only; a retained job does
+                # not keep it.
+                item.raw_llm_output = None
+                item.proof_evidence = None
         
         # Process all items concurrently. The tasks copy the job's math
         # deadline from this context (GHSA-qgjc).
@@ -305,12 +318,16 @@ class BatchVerificationService:
                 item.query,
                 organization_id=organization_id
             )
+            dr = natural_language_diagnostic(result)
+            item.raw_llm_output = dr.raw_llm_output
             dr = attest_and_enforce(
-                natural_language_diagnostic(result),
+                dr,
                 engine="natural_language",
                 query=item.query,
+                organization_id=organization_id,
                 admission=natural_language_admission,
             )
+            item.proof_evidence = dr.proof_evidence
             # As /verify/natural_language: the verdict covers the translated
             # expression, so admission is decided by its own rule.
             return merge_diagnostic_result(dr) | {"admission": natural_language_admission(dr).value}
@@ -322,12 +339,16 @@ class BatchVerificationService:
                 item.query,
                 organization_id=organization_id
             )
+            dr = logic_diagnostic(result)
+            item.raw_llm_output = dr.raw_llm_output
             dr = attest_and_enforce(
-                logic_diagnostic(result),
+                dr,
                 engine="logic",
                 query=item.query,
+                organization_id=organization_id,
                 admission=natural_language_admission,
             )
+            item.proof_evidence = dr.proof_evidence
             # As /verify/logic: the verdict covers the constraints an LLM
             # translated the question into, so it is admitted by the same rule
             # as a natural-language verdict (#320).
@@ -339,7 +360,7 @@ class BatchVerificationService:
             # not block the event loop (#391) or other routes' threads.
             from qwed_new.core.math_worker import run_in_math_thread
 
-            return await run_in_math_thread(self._verify_batch_math, item)
+            return await run_in_math_thread(self._verify_batch_math, item, organization_id)
 
         elif item.verification_type == VerificationType.CODE:
             from qwed_new.core.code_verifier import CodeVerifier
@@ -350,7 +371,8 @@ class BatchVerificationService:
                     item.query,
                     language=item.params.get("language", "python")
                 )
-                dr = attest_and_enforce(result, engine="code", query=item.query, admission=admission_decision)
+                dr = attest_and_enforce(result, engine="code", query=item.query, organization_id=organization_id, admission=admission_decision)
+                item.proof_evidence = dr.proof_evidence
                 serialized = dr.to_dict()
                 # Gate on admission like /verify/code: VERIFIED-as-unsafe code
                 # must never be admitted by authority-only consumers (#254).
@@ -368,7 +390,10 @@ class BatchVerificationService:
                     item.query,
                     item.params.get("context", "")
                 )
-                return attest_and_enforce(result, engine="fact", query=item.query).to_dict()
+                item.raw_llm_output = getattr(result, "raw_llm_output", None)
+                dr = attest_and_enforce(result, engine="fact", query=item.query, organization_id=organization_id)
+                item.proof_evidence = dr.proof_evidence
+                return dr.to_dict()
 
             return await asyncio.to_thread(_verify_fact)
 
@@ -388,7 +413,8 @@ class BatchVerificationService:
                     schema_ddl,
                     dialect=item.params.get("dialect", "sqlite")
                 )
-                dr = attest_and_enforce(result, engine="sql", query=item.query, admission=admission_decision)
+                dr = attest_and_enforce(result, engine="sql", query=item.query, organization_id=organization_id, admission=admission_decision)
+                item.proof_evidence = dr.proof_evidence
                 serialized = dr.to_dict()
                 # As /verify/sql: a proven-malicious query is VERIFIED but
                 # must not be admitted (#307).
@@ -400,7 +426,7 @@ class BatchVerificationService:
         else:
             raise ValueError(f"Unknown verification type: {item.verification_type}")
 
-    def _verify_batch_math(self, item: BatchItem) -> Dict[str, Any]:
+    def _verify_batch_math(self, item: BatchItem, organization_id: Optional[int] = None) -> Dict[str, Any]:
         """Verify a MATH batch item through the DiagnosticResult + attestation trust boundary (#271).
 
         SymPy runs in a math worker process with a wall-clock limit
@@ -420,7 +446,8 @@ class BatchVerificationService:
         # As /verify/math: a VERIFIED identity is signed and its attestation
         # enforced, and is BLOCKED if signing fails (#271, #320). Admission is
         # decided apart from the verdict, as there (#307).
-        dr = attest_and_enforce(dr, engine="math", query=item.query, admission=admission_decision)
+        dr = attest_and_enforce(dr, engine="math", query=item.query, organization_id=organization_id, admission=admission_decision)
+        item.proof_evidence = dr.proof_evidence
         return merge_diagnostic_result(dr) | {"admission": admission_decision(dr).value}
 
     def get_job(self, job_id: str) -> Optional[BatchJob]:

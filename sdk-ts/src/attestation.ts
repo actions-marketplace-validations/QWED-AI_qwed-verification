@@ -30,6 +30,96 @@ import type { AttestationClaims } from './types';
 export const DEFAULT_ISSUER = 'did:qwed:node:local';
 export const JWKS_PATH = '/.well-known/jwks.json';
 const TOKEN_TYPE = 'qwed-attestation+jwt';
+// A token's format is named by its typ and its qwed.version, and names its
+// one algorithm, ES256, which is checked before any key is used (#736).
+// A 1.1 token also signs the QWED version that decided the result (#734);
+// servers before that issue 1.0.
+const TOKEN_VERSIONS = ['1.0', '1.1'];
+const SIGNS_VERIFIER_VERSION = '1.1';
+// A QWED version as a token signs it: X.Y.Z in ASCII digits, no part with a
+// leading zero or more than six digits, and nothing else.
+const VERIFIER_VERSION = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
+
+/** `value` as [major, minor, patch], or undefined if it is not written exactly as X.Y.Z. */
+function versionParts(value: unknown): [number, number, number] | undefined {
+    const found = typeof value === 'string' ? VERIFIER_VERSION.exec(value) : null;
+    return found ? [Number(found[1]), Number(found[2]), Number(found[3])] : undefined;
+}
+
+/**
+ * Throw AttestationError unless the verified `claims` name `audience` as who
+ * the token was issued for (`qwed.audience`, #734). The two are compared as
+ * written; a token that names no audience is refused.
+ */
+export function checkAudience(claims: AttestationClaims | undefined, audience: string): void {
+    requireAudience(claims?.qwed?.audience, audience);
+}
+
+function requireAudience(signed: unknown, audience: unknown): void {
+    if (typeof audience !== 'string' || audience.length === 0 || typeof signed !== 'string' || signed !== audience) {
+        throw new AttestationError('attestation was issued for another audience (audience differs)');
+    }
+}
+
+/**
+ * Throw AttestationError unless the verified `claims` sign a QWED version of
+ * at least `minimum` ("X.Y.Z", #734). A token that signs no version is
+ * refused, and so is a `minimum` that is not a version, so that a mistyped
+ * one refuses every token.
+ */
+export function checkVerifierVersion(claims: AttestationClaims | undefined, minimum: string): void {
+    requireVersionAtLeast(claims?.qwed?.verifier_version, minimum);
+}
+
+/** Throw unless `signedVersion`, a token's `qwed.verifier_version`, is a version of at least `minimum`. */
+function requireVersionAtLeast(signedVersion: unknown, minimum: string): void {
+    const least = versionParts(minimum);
+    if (!least) {
+        throw new AttestationError('the minimum verifier version is not of the form X.Y.Z');
+    }
+    const signed = versionParts(signedVersion);
+    if (!signed) {
+        throw new AttestationError('attestation does not say which QWED version decided it');
+    }
+    for (let i = 0; i < 3; i += 1) {
+        if (signed[i] !== least[i]) {
+            if (signed[i] < least[i]) {
+                throw new AttestationError('attestation was decided by a QWED version below the minimum');
+            }
+            return;
+        }
+    }
+}
+
+/**
+ * Why attestation keys are not fetched from `baseUrl`, or undefined if they
+ * may be (#735). Keys fetched from a server are as good as the connection to
+ * it: over https that is the server's certificate; over plain http it is
+ * nothing, unless the server is this machine ("localhost" or a loopback
+ * address). The URL is read as `fetch` reads it, so the host checked is the
+ * host asked. A URL that cannot be read, or of another scheme, is refused.
+ */
+export function keyFetchRefusal(baseUrl: unknown): string | undefined {
+    const refusal = 'attestation keys are not fetched over plain http from a host that is not this machine: whoever controls the connection could serve their own. Pin the keys, or use https';
+    let url: URL;
+    try {
+        url = new URL(String(baseUrl));
+    } catch {
+        return refusal;
+    }
+    if (url.protocol === 'https:' && url.hostname !== '') {
+        return undefined;
+    }
+    if (url.protocol === 'http:' && isThisMachine(url.hostname)) {
+        return undefined;
+    }
+    return refusal;
+}
+
+/** Whether `hostname`, as URL gives it, is "localhost" or a loopback address. */
+function isThisMachine(hostname: string): boolean {
+    return hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+}
 
 /** The attestation does not verify, or does not attest this answer. */
 export class AttestationError extends Error {
@@ -87,11 +177,68 @@ export interface VerifyAttestationOptions {
      * See `checkAdmission`.
      */
     admission?: string;
+    /**
+     * When given ("X.Y.Z"), the oldest QWED version whose verdict is
+     * accepted (#734): the token must sign that version or a later one. A
+     * token that signs no version is refused.
+     */
+    minVerifierVersion?: string;
+    /**
+     * When given ("org:" and the organisation's number), who the token must
+     * have been issued for (`qwed.audience`, #734). A token that names no
+     * audience is refused.
+     */
+    audience?: string;
     issuer?: string;
     /** Clock skew allowed on expiry, in seconds. */
     leewaySeconds?: number;
     /** The current time in seconds (tests). */
     now?: number;
+    /**
+     * When given (Unix seconds, or a Date), not after now: check the token as
+     * it stood then instead of now, issued by then and not yet expired then
+     * (#578). For a token kept with a record, at the record's time, once it
+     * has expired; the key that signed it must still be in the JWKS given.
+     */
+    at?: number | Date;
+}
+
+/** `at` as Unix seconds, as precise as given, or an AttestationError for anything else. */
+function archiveTime(at: unknown): number {
+    const seconds = at instanceof Date ? at.getTime() / 1000 : at;
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds)) {
+        throw new AttestationError('the time to verify at must be Unix seconds or a Date');
+    }
+    return seconds;
+}
+
+/**
+ * As the Python SDK's check_times_at (#578): the claims were valid at `at`,
+ * a time not after now: issued by then, valid by then (nbf, where there is
+ * one), and not yet expired then. `leeway` widens each bound.
+ */
+function checkTimesAt(claims: Record<string, unknown>, at: number, leeway: number, now: number): void {
+    // The leeway widens the token's bounds, not this one.
+    if (at > now) {
+        throw new AttestationError('the time to verify at is in the future');
+    }
+    const { iat, exp, nbf } = claims;
+    if (!isSeconds(iat) || !isSeconds(exp) || (nbf !== undefined && !isSeconds(nbf))) {
+        throw new AttestationError('attestation signature or claims do not verify');
+    }
+    if (iat > at + leeway) {
+        throw new AttestationError('attestation was issued after that time');
+    }
+    if (nbf !== undefined && (nbf as number) > at + leeway) {
+        throw new AttestationError('attestation was not yet valid at that time (nbf)');
+    }
+    if (at >= exp + leeway) {
+        throw new AttestationError('attestation had expired at that time');
+    }
+}
+
+function isSeconds(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value);
 }
 
 type Subtle = typeof globalThis.crypto.subtle;
@@ -107,7 +254,7 @@ async function subtleCrypto(): Promise<Subtle> {
     return nodeCrypto.webcrypto.subtle as unknown as Subtle;
 }
 
-function base64UrlBytes(segment: string): Uint8Array {
+function base64UrlBytes(segment: string): Uint8Array<ArrayBuffer> {
     if (!/^[A-Za-z0-9_-]*$/.test(segment)) {
         throw new AttestationError('attestation is not a JWT');
     }
@@ -242,17 +389,54 @@ export async function verifyAttestation(
     }
     const now = options.now ?? Math.floor(Date.now() / 1000);
     const leeway = options.leewaySeconds ?? 0;
-    // As RFC 7519 and PyJWT: expired once now reaches exp, and not valid
-    // while now is before an nbf the token carries.
-    if (typeof claims.exp !== 'number' || now >= claims.exp + leeway) {
-        throw new AttestationError('attestation has expired');
+    // A NaN now would make every time comparison false, so pass (CodeAnt).
+    if (options.now !== undefined && (typeof options.now !== 'number' || !Number.isFinite(options.now))) {
+        throw new AttestationError('now must be a finite number of seconds');
     }
-    if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || now + leeway < claims.nbf)) {
-        throw new AttestationError('attestation is not yet valid (nbf)');
+    // A NaN or infinite leeway would make every time check pass.
+    if (typeof leeway !== 'number' || !Number.isFinite(leeway) || leeway < 0) {
+        throw new AttestationError('leewaySeconds must be a finite number of seconds, not negative');
+    }
+    if (options.at !== undefined) {
+        // Not floored: `at` keeps its fraction, so the time it is compared
+        // with must too (Gitar).
+        checkTimesAt(claims, archiveTime(options.at), leeway, options.now ?? Date.now() / 1000);
+    } else {
+        // As RFC 7519 and PyJWT: expired once now reaches exp, and not valid
+        // while now is before an nbf the token carries.
+        if (typeof claims.exp !== 'number' || now >= claims.exp + leeway) {
+            throw new AttestationError('attestation has expired');
+        }
+        if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || now + leeway < claims.nbf)) {
+            throw new AttestationError('attestation is not yet valid (nbf)');
+        }
     }
 
-    const qwed = claims.qwed as { result?: { status?: unknown }; proof_hash?: unknown; query_hash?: unknown } | undefined;
-    if (!qwed || typeof qwed !== 'object' || qwed.result?.status !== 'VERIFIED') {
+    const qwed = claims.qwed as
+        {
+            version?: unknown; verifier_version?: unknown; audience?: unknown; result?: { status?: unknown };
+            proof_hash?: unknown; query_hash?: unknown;
+        } | undefined;
+    // A format this client does not know is refused (#736).
+    if (!qwed || typeof qwed !== 'object' || typeof qwed.version !== 'string' || !TOKEN_VERSIONS.includes(qwed.version)) {
+        throw new AttestationError('attestation is of a format this client does not know');
+    }
+    // A 1.1 token says which QWED version decided it (#734).
+    if (qwed.version === SIGNS_VERIFIER_VERSION && !versionParts(qwed.verifier_version)) {
+        throw new AttestationError('attestation does not say which QWED version decided it');
+    }
+    if (options.minVerifierVersion !== undefined) {
+        requireVersionAtLeast(qwed.verifier_version, options.minVerifierVersion);
+    }
+    if (options.audience !== undefined) {
+        requireAudience(qwed.audience, options.audience);
+    }
+    // An audience is text (#734). The Go and Rust SDKs cannot read any other
+    // kind, and no server issues one: refused here too, asked for or not.
+    if (qwed.audience !== undefined && qwed.audience !== null && typeof qwed.audience !== 'string') {
+        throw new AttestationError('attestation names an audience that is not text');
+    }
+    if (qwed.result?.status !== 'VERIFIED') {
         throw new AttestationError('attestation does not attest a VERIFIED result');
     }
     if (qwed.proof_hash !== options.proofRef) {

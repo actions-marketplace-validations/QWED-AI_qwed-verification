@@ -27,7 +27,6 @@ SERVER_LOCK = (ROOT / "requirements-server.txt").read_text(encoding="utf-8")
 
 SERVER_SECRETS = (
     "QWED_CORS_ORIGINS",
-    "API_KEY_SECRET",
     "QWED_JWT_SECRET_KEY",
     "QWED_API_KEY_LOOKUP_SECRET",
     "QWED_AUDIT_SECRET_KEY",
@@ -122,7 +121,7 @@ def test_the_build_context_leaves_out_tests_and_other_sdks_but_not_what_images_c
         copied.update(sources)
     assert copied == {
         "requirements-server.txt", "src/qwed_new", "qwed_sdk", "requirements.txt", "action_entrypoint.py",
-        "LICENSE", "NOTICE",
+        "LICENSE", "NOTICE", "requirements-image-tools.txt",
     }
     for source in copied:
         top = source.split("/")[0]
@@ -281,11 +280,11 @@ def test_kubernetes_pins_the_first_server_image():
     deployment = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "deployment.yaml").read_text(encoding="utf-8"))
     image = deployment["spec"]["template"]["spec"]["containers"][0]["image"]
 
-    assert image == "docker.io/qwedai/qwed-verification:10.0.0"
+    assert image == "docker.io/qwedai/qwed-verification:16.0.0"
 
 
 def test_the_kubernetes_secret_has_every_server_secret():
-    secret = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "secret.yaml").read_text(encoding="utf-8"))
+    secret = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "secret.yaml.example").read_text(encoding="utf-8"))
     config = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "configmap.yaml").read_text(encoding="utf-8"))
     provided = set(secret["stringData"]) | set(config["data"])
 
@@ -295,7 +294,7 @@ def test_the_kubernetes_secret_has_every_server_secret():
 def test_shipped_secret_and_env_files_hold_no_placeholder_values():
     # A filled-in-looking placeholder passes "is it set?" checks and fails
     # only at runtime; an empty value is refused up front.
-    secret = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "secret.yaml").read_text(encoding="utf-8"))
+    secret = yaml.safe_load((ROOT / "deploy" / "kubernetes" / "secret.yaml.example").read_text(encoding="utf-8"))
     assert all(value == "" for value in secret["stringData"].values())
 
     example = (ROOT / "deploy" / ".env.example").read_text(encoding="utf-8")

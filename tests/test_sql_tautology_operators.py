@@ -39,7 +39,6 @@ TAUTOLOGIES = [
     "id = 5 OR id = id",
     "id = 5 OR id >= id",
     "id = 5 OR NOT (id <> id)",
-    "id = 5 OR 1 <=> 1",
     "id = 5 OR id IS NOT DISTINCT FROM id",
     "id = 5 OR 'a' NOT LIKE 'b'",
     "id = 5 OR 'a' NOT ILIKE 'B'",
@@ -48,7 +47,9 @@ TAUTOLOGIES = [
 
 UNEVALUATED = [
     "id = 5 OR UPPER('a') = 'A'",
-    "id = 5 OR 'a%' LIKE 'a\\%'",
+    # An escape the fold does not work out. (A backslash escape is refused
+    # earlier: the database may read it differently, GHSA-xpfc.)
+    "id = 5 OR 'a%' LIKE 'a!%' ESCAPE '!'",
     "id = 5 OR 5/2 = 2",
     "id = 5 OR 1/0 IS NULL",
     "id = 5 OR 1 + 'a' = 1",
@@ -69,6 +70,33 @@ def test_always_true_filters_are_refused(predicate, dialect):
     assert admission_decision(result).value == "BLOCKED"
 
 
+# <=> is null-safe equality in MySQL, Spark, Hive, ClickHouse and their kin,
+# so these filters are always true there. sqlglot 30.36.0 reads <=> in
+# PostgreSQL and Redshift as an operator an extension defines (pgvector's
+# cosine distance), in DuckDB as a cosine distance, and not at all in SQLite,
+# BigQuery, T-SQL or Trino; older versions read it as null-safe equality
+# everywhere. Whichever way it is read, the filter is not admitted.
+NULL_SAFE_TAUTOLOGIES = ["id = 5 OR 1 <=> 1", "id = 5 OR id <=> id", "id = 5 OR NOT (1 <=> 2)"]
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "spark", "databricks", "hive", "clickhouse", "starrocks", "doris", "singlestore"])
+@pytest.mark.parametrize("predicate", NULL_SAFE_TAUTOLOGIES)
+def test_an_always_true_null_safe_equality_is_refused(predicate, dialect):
+    result = _verify(WHERE + predicate, dialect)
+    fields = result.developer_fields
+    assert fields["is_valid"] is False, fields
+    assert fields["malicious_classification"] is True
+    assert admission_decision(result).value == "BLOCKED"
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "redshift", "duckdb", "sqlite", "bigquery", "tsql", "trino"])
+@pytest.mark.parametrize("predicate", NULL_SAFE_TAUTOLOGIES)
+def test_a_filter_widened_with_another_reading_of_null_safe_equality_is_not_admitted(predicate, dialect):
+    result = _verify(WHERE + predicate, dialect)
+    assert result.developer_fields["is_valid"] is False, result.developer_fields
+    assert admission_decision(result).value == "BLOCKED"
+
+
 @pytest.mark.parametrize("predicate", UNEVALUATED)
 def test_a_constant_filter_that_cannot_be_worked_out_is_not_admitted(predicate):
     result = _verify(WHERE + predicate)
@@ -77,6 +105,12 @@ def test_a_constant_filter_that_cannot_be_worked_out_is_not_admitted(predicate):
     assert fields["constraint_id"] == CONSTRAINT_UNEVALUATED_PREDICATE
     assert fields["malicious_classification"] is False
     assert any(issue["type"] == "unevaluated_constant_predicate" for issue in fields["issues"])
+    assert admission_decision(result).value == "BLOCKED"
+
+
+def test_a_backslash_escape_is_refused_before_it_is_worked_out():
+    result = _verify(WHERE + "id = 5 OR 'a%' LIKE 'a\\%'")
+    assert result.developer_fields["constraint_id"] == "sql_verifier.ambiguous_tokenization"
     assert admission_decision(result).value == "BLOCKED"
 
 
@@ -95,8 +129,6 @@ ADMITTED = [
     WHERE + "id % 2 = 0",
     WHERE + "NOT (role = 'guest')",
     WHERE + "id = 5 OR 1 IN (2, 3)",
-    WHERE + "id = 5 OR 'a' LIKE 'b%'",
-    WHERE + "id = 5 OR 'a' NOT LIKE 'a%'",
     WHERE + "id = 5 OR 1 IS NULL",
     WHERE + "name IS NOT NULL",
 ]
@@ -107,6 +139,16 @@ def test_filters_that_read_data_are_still_admitted(query):
     result = _verify(query)
     assert result.developer_fields["is_valid"] is True, result.developer_fields
     assert admission_decision(result).value == "ADMIT"
+
+
+@pytest.mark.parametrize("operand", ["'a' LIKE 'b%'", "'a' NOT LIKE 'a%'", "CAST(2.0 AS INT) = 3"])
+def test_a_constant_or_operand_is_skipped_only_when_every_engine_reads_it_false(operand):
+    # An OR operand must restrict a column (GHSA-xpfc). A constant one is
+    # skipped only when it is FALSE, NULL or a comparison of small integers:
+    # the folder and an engine can read strings, decimals and casts apart.
+    result = _verify(WHERE + "id = 5 OR " + operand)
+    assert result.developer_fields["constraint_id"] == "sql_verifier.unrestricted_or"
+    assert admission_decision(result).value == "BLOCKED"
 
 
 @pytest.mark.parametrize(
@@ -151,7 +193,7 @@ def test_a_long_like_is_not_worked_out_and_so_not_admitted():
     assert admission_decision(result).value == "BLOCKED"
 
 
-@pytest.mark.parametrize("predicate", TAUTOLOGIES + UNEVALUATED)
+@pytest.mark.parametrize("predicate", TAUTOLOGIES + UNEVALUATED + NULL_SAFE_TAUTOLOGIES)
 def test_code_verifier_sql_refuses_the_same_filters(predicate):
     # The advisory's rows came back VERIFIED · ADMIT through
     # CodeVerifier.verify_code(..., language="sql") as well, which had only a
@@ -220,7 +262,7 @@ def test_exact_decimal_arithmetic_and_safe_casts_still_fold():
     with pytest.raises(_NotConstant):
         _divide(one, 3)
     assert _modulo(Decimal("7.5"), 2) == Decimal("1.5")
-    assert _verify(WHERE + "id = 5 OR CAST(2.0 AS INT) = 3").developer_fields["is_valid"] is True
+    assert _fold("CAST(2.0 AS INT) = 3") is False
 
 
 def _fold(predicate, dialect="postgres"):

@@ -19,6 +19,9 @@ class _StubTranslator:
             self.last_resolved_provider = provider
         return self.task
 
+    def translation_model(self, provider_key=None):
+        return None
+
 
 def test_verify_from_natural_language_uses_requested_provider(monkeypatch):
     task = LogicVerificationTask(
@@ -28,7 +31,7 @@ def test_verify_from_natural_language_uses_requested_provider(monkeypatch):
     )
     stub = _StubTranslator(task)
     monkeypatch.setattr(
-        "qwed_new.core.dsl_logic_verifier.TranslationLayer",
+        "qwed_new.core.translator.TranslationLayer",
         lambda: stub,
     )
 
@@ -52,7 +55,7 @@ def test_verify_from_natural_language_handles_required_phrases(monkeypatch):
     )
     stub = _StubTranslator(task)
     monkeypatch.setattr(
-        "qwed_new.core.dsl_logic_verifier.TranslationLayer",
+        "qwed_new.core.translator.TranslationLayer",
         lambda: stub,
     )
 
@@ -71,7 +74,7 @@ def test_verify_from_natural_language_empty_constraints_returns_error(monkeypatc
     task = LogicVerificationTask(variables={"x": "Int"}, constraints=[], goal="SATISFIABILITY")
     stub = _StubTranslator(task)
     monkeypatch.setattr(
-        "qwed_new.core.dsl_logic_verifier.TranslationLayer",
+        "qwed_new.core.translator.TranslationLayer",
         lambda: stub,
     )
 
@@ -136,7 +139,7 @@ def test_contradictory_categorical_claim_is_not_verified(monkeypatch):
         goal="SATISFIABILITY",
     )
     stub = _StubTranslator(task=task, resolved_provider="openai_compat")
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: stub)
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: stub)
 
     verifier = DSLLogicVerifier()
     result = verifier.verify_from_natural_language(query="tier is gold and silver", provider="openai_compat")
@@ -152,7 +155,7 @@ def test_verify_from_natural_language_uses_resolved_provider(monkeypatch):
         goal="SATISFIABILITY",
     )
     stub = _StubTranslator(task=task, resolved_provider="openai_compat")
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: stub)
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: stub)
 
     verifier = DSLLogicVerifier()
     result = verifier.verify_from_natural_language(
@@ -171,7 +174,10 @@ def test_verify_from_natural_language_sanitizes_translation_error(monkeypatch):
         def translate_logic(self, user_query: str, provider: Optional[str] = None):
             raise RuntimeError("sensitive upstream details")
 
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: _FailingTranslator())
+        def translation_model(self, provider_key=None):
+            return None
+
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: _FailingTranslator())
 
     verifier = DSLLogicVerifier()
     result = verifier.verify_from_natural_language(query="test", provider="openai_compat")
@@ -188,7 +194,7 @@ def test_verify_from_natural_language_preserves_unsupported_goal_error(monkeypat
         goal="MAXIMIZE",
     )
     stub = _StubTranslator(task=task, resolved_provider="openai_compat")
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: stub)
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: stub)
 
     verifier = DSLLogicVerifier()
     result = verifier.verify_from_natural_language(query="maximize x", provider="openai_compat")
@@ -205,7 +211,7 @@ def test_verify_from_natural_language_masks_non_goal_value_errors(monkeypatch):
         goal="SATISFIABILITY",
     )
     stub = _StubTranslator(task=task, resolved_provider="openai_compat")
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: stub)
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: stub)
 
     verifier = DSLLogicVerifier()
     result = verifier.verify_from_natural_language(query="x > 0.1", provider="openai_compat")

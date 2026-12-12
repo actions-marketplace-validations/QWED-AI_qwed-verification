@@ -6,11 +6,15 @@ It selects the active provider based on configuration.
 """
 
 import ast
+import logging
+from typing import Any
 
 from qwed_new.config import settings, ProviderType
 from qwed_new.core.router import UNKNOWN_PROVIDER
 from qwed_new.core.schemas import MathVerificationTask
-from qwed_new.providers.base import RETIRED_PROVIDERS, LLMProvider, ProviderConfigError
+from qwed_new.core.security import EnhancedSecurityGateway
+from qwed_new.core.translation_record import Translation
+from qwed_new.providers.base import RETIRED_PROVIDERS, LLMProvider, ProviderConfigError, TranslationRefused
 from qwed_new.providers.azure_openai import AzureOpenAIProvider
 from qwed_new.providers.anthropic import AnthropicProvider
 from qwed_new.providers.auto_shift import AutoShiftProvider
@@ -19,9 +23,18 @@ from qwed_new.providers.gemini_provider import GeminiProvider
 from qwed_new.providers.openai_compat import OpenAICompatProvider
 from qwed_new.providers.ollama_provider import OllamaProvider
 
+logger = logging.getLogger(__name__)
+
 
 class SecurityError(ValueError):
-    """Raised when LLM output violates safety checks."""
+    """Raised when LLM output violates safety checks.
+
+    ``translation`` is the refused output, with the provider and model that
+    gave it, where a model returned one: the audit row keeps it (#578), and
+    the message is unchanged.
+    """
+
+    translation: Translation | None = None
 
 
 SAFETY_VALIDATOR_REJECTION = "Expression rejected by safety validator"
@@ -31,9 +44,25 @@ class TranslationLayer:
     """
     The main entry point for translation.
     Delegates to the configured LLM provider.
+
+    Every translation method screens each caller-controlled text before any
+    provider sees it, so a route that calls the model directly (consensus,
+    stats, fact) is screened too (#632). A refused text raises
+    ``TranslationRefused``.
+
+    - A maths or logic question gets the check the control plane runs on
+      ``/verify/natural_language`` and ``/verify/logic``, so consensus
+      refuses what those routes refuse.
+    - Stats and fact text (the question, each column name, the claim and the
+      context) gets the phrase check the policy engine runs, with its
+      10,000-character bound. The maths check adds layers written for a
+      maths question (Base64 payloads, likeness to its system prompt,
+      words such as jailbreak and sudo, mixed scripts, zero-width
+      characters) that a data file's header or a fact's context can trip.
     """
-    
+
     def __init__(self):
+        self._screen = EnhancedSecurityGateway()
         # Lazy loading: providers are instantiated on first use
         self._providers = {}
         self._provider_classes = {
@@ -94,12 +123,56 @@ class TranslationLayer:
 
         self.last_resolved_provider = key
 
-        # Lazy instantiation: only create provider when first requested
-        if key not in self._providers:
-            self._providers[key] = self._provider_classes[key]()
+        # Lazy instantiation: only create provider when first requested.
+        # Two threads asking first at once may each build one; setdefault
+        # keeps the first stored, so every caller uses, and
+        # translation_model reads, the same instance (#585).
+        provider = self._providers.get(key)
+        if provider is None:
+            provider = self._providers.setdefault(key, self._provider_classes[key]())
         
-        return self._providers[key]
+        return provider
     
+    def translation_model(self, provider_key: str | None = None) -> str | None:
+        """The model behind the provider ``provider_key`` selects, as its
+        user configured it, read from the instance that translated (#585).
+        Under auto-shift it is the side that answered this thread's last
+        call, so read it on the thread that translated. None when no
+        provider QWED knows has run here for that key, or it names no
+        model: reading it never fails a translation that succeeded."""
+        key = self._normalize_provider_key(provider_key) or self.default_provider
+        provider = self._providers.get(key)
+        if not isinstance(provider, LLMProvider):
+            return None
+        model = provider.model_id
+        return model if isinstance(model, str) and model else None
+
+    def translation(
+        self, kind: str, output: Any, provider_key: str | None = None, *, engine: str | None = None
+    ) -> Translation:
+        """``output``, what a translation call returned, with the provider
+        ``provider_key`` selects and the model that answered (#578).
+
+        Call it on the thread that made the call, right after it, as for
+        ``translation_model``. The provider is the key the call resolved,
+        computed from ``provider_key`` rather than read from
+        ``last_resolved_provider``, which another thread may have changed on
+        a shared instance. Under auto-shift it is "auto", as the result names
+        it, and ``answering_provider`` names the side that answered this
+        thread's call, as ``translation_model`` names its model.
+        """
+        key = self._normalize_provider_key(provider_key) or self.default_provider
+        provider = self._providers.get(key)
+        answering = provider.answered_provider if isinstance(provider, AutoShiftProvider) else None
+        return Translation(
+            kind=kind,
+            output=output,
+            provider_used=key,
+            translation_model=self.translation_model(provider_key),
+            engine=engine,
+            answering_provider=answering,
+        )
+
     def _validate_math_output(self, task: MathVerificationTask) -> None:
         """
         Validate LLM output before using it.
@@ -147,15 +220,52 @@ class TranslationLayer:
         if not (0.0 <= task.confidence <= 1.0):
             raise SecurityError("Invalid confidence value")
 
+    @staticmethod
+    def _refused(reason: str) -> TranslationRefused:
+        """The refusal for ``reason``, logged here, where every route's screen
+        runs: the caller reads only its cause's message, as the reason names
+        the pattern the screen matched (#519)."""
+        logger.warning("Translation input refused: %s", reason)
+        return TranslationRefused(f"Security Policy Violation: {reason}")
+
+    def _screened(self, text: str) -> str:
+        """A maths or logic question, once the control plane's check passes;
+        otherwise ``TranslationRefused``, with the reason it gives."""
+        is_safe, reason = self._screen.detect_advanced_injection(str(text))
+        if not is_safe:
+            raise self._refused(reason)
+        return text
+
+    def screen_question(self, text: str) -> str:
+        """The check ``translate`` and ``translate_logic`` run, for a caller
+        that refuses a question before dispatching it to anything (consensus,
+        #632); ``TranslationRefused`` when it is refused."""
+        return self._screened(text)
+
+    def _screened_data(self, text: str) -> str:
+        """Stats or fact text, once the policy engine's phrase check passes;
+        otherwise ``TranslationRefused``. Its length bound also keeps the
+        phrase patterns' cost bounded on a long context."""
+        is_safe, reason = self._screen.basic_gateway.detect_injection(str(text), whole_words=True)
+        if not is_safe:
+            raise self._refused(reason)
+        return text
+
     def translate(self, user_query: str, provider: str | None = None) -> MathVerificationTask:
         """
         Translate query using the specified provider.
         Includes output verification for security.
         """
-        task = self._get_provider(provider).translate(user_query)
+        text = self._screened(user_query)
+        task = self._get_provider(provider).translate(text)
         
         # ADD: Output verification (OWASP LLM05:2025)
-        self._validate_math_output(task)
+        try:
+            self._validate_math_output(task)
+        except SecurityError as refused:
+            # The refused output still goes to the audit row (#578).
+            refused.translation = self.translation("math", task, provider)
+            raise
         
         return task
 
@@ -163,22 +273,31 @@ class TranslationLayer:
         """
         Translate logic query using the specified provider.
         """
-        return self._get_provider(provider).translate_logic(user_query)
+        text = self._screened(user_query)
+        return self._get_provider(provider).translate_logic(text)
 
     def refine_logic(self, user_query: str, previous_error: str, provider: str | None = None):
         """
         Refine logic query based on feedback.
         """
-        return self._get_provider(provider).refine_logic(user_query, previous_error)
+        text = self._screened(user_query)
+        self._screened_data(previous_error)
+        return self._get_provider(provider).refine_logic(text, previous_error)
 
     def translate_stats(self, query: str, columns: list[str], provider: str | None = None) -> str:
         """
         Generate Python code for statistical verification.
         """
-        return self._get_provider(provider).translate_stats(query, columns)
+        text = self._screened_data(query)
+        # The column names are the uploaded CSV's header: caller text too.
+        for name in columns:
+            self._screened_data(name)
+        return self._get_provider(provider).translate_stats(text, columns)
 
     def verify_fact(self, claim: str, context: str, provider: str | None = None) -> dict:
         """
         Verify a claim against a context.
         """
-        return self._get_provider(provider).verify_fact(claim, context)
+        text = self._screened_data(claim)
+        self._screened_data(context)
+        return self._get_provider(provider).verify_fact(text, context)

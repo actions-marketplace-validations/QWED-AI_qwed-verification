@@ -125,11 +125,14 @@ class _StubTranslator:
         self.last_resolved_provider = provider
         return self.task
 
+    def translation_model(self, provider_key=None):
+        return None
+
 
 def _verify_nl(monkeypatch, variables, constraints):
     task = LogicVerificationTask(variables=variables, constraints=constraints, goal="SATISFIABILITY")
     stub = _StubTranslator(task)
-    monkeypatch.setattr("qwed_new.core.dsl_logic_verifier.TranslationLayer", lambda: stub)
+    monkeypatch.setattr("qwed_new.core.translator.TranslationLayer", lambda: stub)
     result = DSLLogicVerifier().verify_from_natural_language("flag must be true", provider="anthropic")
     assert stub.calls == [("flag must be true", "anthropic")]
     assert result.provider_used == "anthropic"
@@ -144,7 +147,7 @@ def test_bridge_bool_literal_on_non_bool_variable_is_error(monkeypatch, variable
     assert result.model is None
     assert result.error == (
         "Z3 compilation error: EQ compares a Boolean literal with a non-Boolean "
-        "value: flag vs True. Declare Boolean variables with (VAR name Bool)."
+        "value: flag vs True. Declare Boolean variables as Bool in the variables list."
     )
 
 

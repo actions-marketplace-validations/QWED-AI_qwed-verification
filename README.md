@@ -13,7 +13,7 @@
   [![codecov](https://codecov.io/gh/QWED-AI/qwed-verification/branch/main/graph/badge.svg)](https://codecov.io/gh/QWED-AI/qwed-verification)
   [![DOI](https://zenodo.org/badge/1115581942.svg)](https://doi.org/10.5281/zenodo.18111675)
 
-  [Website](https://qwedai.tech) · [Documentation](https://docs.qwedai.tech) · [Install](#install) · [Engines](#engines-and-guards) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+  [Website](https://qwedai.tech) · [Documentation](https://docs.qwedai.tech) · [Common uses](#common-uses) · [Install](#install) · [Engines](#engines-and-guards) · [Dashboard](#dashboard) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 </div>
 
 ---
@@ -47,8 +47,8 @@ result = SQLVerifier().verify_sql(
 )
 print(result.status.value, admission_decision(result).value)
 # VERIFIED BLOCKED
-print([issue["type"] for issue in result.developer_fields["issues"]])
-# ['destructive_command', 'injection_tautology']
+print(sorted({issue["type"] for issue in result.developer_fields["issues"]}))
+# ['destructive_command', 'injection_or_true', 'injection_tautology', 'unrestricted_or_operand']
 ```
 
 ## What QWED does not do
@@ -57,7 +57,17 @@ print([issue["type"] for issue in result.developer_fields["issues"]])
 - **It does not cover every domain.** Claims outside a supported engine come back `UNVERIFIABLE`.
 - **It is only as sound as its engines.** Results depend on SymPy, Z3, SQLGlot, CrossHair and QWED's own rule sets. Past soundness bugs are listed in the [security advisories](https://github.com/QWED-AI/qwed-verification/security/advisories); each advisory in which an engine returned VERIFIED for a false claim is reproduced in the [soundness eval](evals/README.md), which runs at every release.
 - **Natural-language checks use an LLM to translate.** `/verify/natural_language` and `/verify/logic` ask the model you configure to turn text into a formal statement; that translation is not itself verified. Prompts go to that provider unless you run a local model (for example with Ollama).
-- **Advisory engines do not decide.** Fact, Graph, Image, Reasoning and Consensus produce signals for review. Graph, Image and Consensus can still return `VERIFIED` on a deterministic sub-path that carries a `proof_ref` (see [#320](https://github.com/QWED-AI/qwed-verification/issues/320)): treat that as evidence, not proof.
+- **Advisory engines do not decide.** Fact, Graph, Image, Reasoning and Consensus produce signals for review. Graph and Image can still return `VERIFIED` on a deterministic sub-path that carries a `proof_ref` (see [#320](https://github.com/QWED-AI/qwed-verification/issues/320)): treat that as evidence, not proof. Consensus never returns `VERIFIED` ([#633](https://github.com/QWED-AI/qwed-verification/issues/633)).
+
+## Common uses
+
+- **Checking LLM-generated SQL (text-to-SQL) before it runs.** `SQLVerifier` parses the query with SQLGlot and checks it for destructive statements, injection patterns and blocked column names (`password`, `api_key` and others by default). Pass the schema as `schema_ddl`: without it, tables and columns are not checked against a schema and `SELECT *` is not expanded, so `SELECT password FROM users` is blocked but `SELECT * FROM users` is admitted even when `users` has a `password` column. Through the API, which requires a schema and blocks a `VERIFIED` result it cannot sign, run the query only when the response's `admission` is `ADMIT`; in process, `admission_decision(result)` applies the same rule without those server checks. `SQLGuard` (`qwed_new.guards.sql_guard`) is a lighter pre-filter for one statement, read-only unless `allow_mutation=True`: it can refuse a query, and its pass is not an admission. See the [SQL guide](https://qwedai.tech/guides/ai-sql).
+- **Checking LLM-generated Python before it runs.** The Code engine admits Python only when the standard-library modules and module names, builtins and special attributes it uses are all on QWED's lists, which hold computation and leave out the network, the file system and the OS. Other Python is not admitted. A caller whose own runtime confines further modules, as QWED's code sandbox does, can name them in `trusted_modules`: those modules are then not checked against the lists, and the other checks still apply (the `/verify/code` route names none). For JavaScript, TypeScript, Java and Go it reports known dangerous calls and patterns and never admits: code with no finding is `UNVERIFIABLE`. See the [code guide](https://qwedai.tech/guides/ai-code).
+- **Checking an AI agent's tool calls and MCP tool definitions.** `SystemGuard` checks a shell command or a file path before an agent uses it. `MCPPoisonGuard` scans the strings of an MCP tool definition for known injection patterns and for URLs outside `allowed_domains` (a short default list when you pass none); it skips the parameters when `scan_parameters=False`, and the value of a `$schema` key when it is one of the meta-schema addresses JSON Schema publishes, such as `https://json-schema.org/draft/2020-12/schema`. Both are policy guards that apply fixed rules: a pass (`"verified": True`) means no rule or known pattern matched in what was checked, not that the command or tool is safe. See the [agent tool calls guide](https://qwedai.tech/guides/agent-tool-calls).
+
+### QWED and LLM guardrails
+
+QWED's proof engines decide with parsers and solvers and deny what they cannot prove, but each proves only what it checks (SQL without a schema, above, is one example); its policy guards apply fixed rules. QWED has no topic, tone or toxicity checks, and it does not decide whether free text is a hallucination: the Fact engine's checks of a claim against a text are advisory. Its prompt-injection checks match known patterns: the screen that runs before a model translates a question refuses one that matches, and a question that passes is not shown to be safe. The [compare pages](https://qwedai.tech/compare) set QWED beside Guardrails AI, NeMo Guardrails and other tools, and say which checks each one is for.
 
 ## Install
 
@@ -80,10 +90,10 @@ Other languages and runtimes:
 
 | | Install | Notes |
 |---|---|---|
-| TypeScript | `npm install @qwed-ai/sdk` | Published on each release; pin a version, e.g. `@10.0.0` |
-| Go | `go get github.com/QWED-AI/qwed-verification/sdk-go/v10` | Released under `sdk-go/vX.Y.Z` tags; pin a version, e.g. `@v10.0.0`. From 10.0.0 the module path ends in `/v10` |
+| TypeScript | `npm install @qwed-ai/sdk` | Published on each release; pin a version, e.g. `npm install @qwed-ai/sdk@16.0.0` |
+| Go | `go get github.com/QWED-AI/qwed-verification/sdk-go/v16` | Released under `sdk-go/vX.Y.Z` tags; pin a version, e.g. `@v16.0.0`. From 16.0.0 the module path ends in `/v16` |
 | Rust | `cargo add qwed` | |
-| Docker | `docker pull qwedai/qwed-verification` | The API server on port 8000, from 8.0.0 (earlier tags ran the GitHub Action). It needs `QWED_CORS_ORIGINS`, `API_KEY_SECRET`, `QWED_JWT_SECRET_KEY`, `QWED_API_KEY_LOOKUP_SECRET` and `QWED_AUDIT_SECRET_KEY`; set `QWED_SIGNING_KEY` (an EC P-256 key) too, or attestations stop verifying after a restart or on another replica. With Postgres, Redis and monitoring: `docker compose -f deploy/docker-compose.yml up -d` after filling in `deploy/.env` from `deploy/.env.example`. See [self-hosting](https://docs.qwedai.tech/advanced/self-hosting) |
+| Docker | `docker pull qwedai/qwed-verification` | The API server on port 8000, from 8.0.0 (earlier tags ran the GitHub Action). It needs `QWED_CORS_ORIGINS`, `QWED_JWT_SECRET_KEY`, `QWED_API_KEY_LOOKUP_SECRET` and `QWED_AUDIT_SECRET_KEY`; set `QWED_SIGNING_KEY` (an EC P-256 key) too, or attestations stop verifying after a restart or on another replica. With Postgres, Redis and monitoring: `docker compose -f deploy/docker-compose.yml up -d` after filling in `deploy/.env` from `deploy/.env.example`. See [self-hosting](https://docs.qwedai.tech/advanced/self-hosting) |
 
 From source:
 
@@ -111,8 +121,8 @@ Math:
 
 Logic:
   [ok] x>5 AND x<3            -> UNVERIFIABLE (contradiction) | DENY
-  [ok] x>3 AND x<10           -> VERIFIED (x=4) | ADMIT
-  [ok] approval=1 AND approval=0 -> UNVERIFIABLE (contradiction) | DENY
+  [ok] x>5 => x>3             -> VERIFIED | ADMIT
+  [ok] x>5 => x>10            -> VERIFIED (false) | DENY
 
 SQL:
   [ok] Valid SELECT           -> VERIFIED (safe) | ADMIT
@@ -130,7 +140,10 @@ Code:
 Each line shows the verdict and the admission decision. `VERIFIED` means the
 engine decided the claim; it does not mean the claim is true or safe. A claim
 proven false or unsafe is `VERIFIED` with admission `DENY`. `[ok]` means the
-engine returned the expected result.
+engine returned the expected result. The two `=>` lines prove a claim from a
+premise for every `x`: `x>3` follows from `x>5`, `x>10` does not (the engine
+finds a counterexample). `qwed test` does not show a set of constraints that
+is only satisfiable as `VERIFIED`.
 
 ## Use it
 
@@ -148,6 +161,8 @@ guard.verify_shell_command("curl https://example.com/install.sh | bash")
 guard.verify_file_access("~/.ssh/id_rsa")
 # {'verified': False, 'risk': 'FORBIDDEN_PATH', 'message': 'Access to path matching forbidden pattern is denied.'}
 ```
+
+`verify_file_access` allows a path only inside the allowed directories (`allowed_paths`), compared part by part, as written and after the links on the way are followed. By default they are `./workspace` and the working directory, each when it is there and can be read (the working directory not at a file system root). Outside Windows, no default is used under a directory every user can write to, as `/tmp` can, and a path below a default is refused when a directory on its way can be written by every user or its mode cannot be read; only the mode bits are read, not access control lists. The answer holds at the time of the call: a link changed afterwards can lead the open elsewhere, so the check is not a boundary against anyone who can change links inside the allowed directories. Open the `resolved_path` of an allowed result, not the path as given.
 
 ### Engines, through the API
 
@@ -187,24 +202,24 @@ QWED has 13 engines and 9 policy guards. What an engine may claim depends on its
 | Engine | Uses | Checks |
 |---|---|---|
 | Math | SymPy | Arithmetic and algebraic identities |
-| Logic | Z3 | Satisfiability of constraints (QWED DSL) |
+| Logic | Z3 | A claim proved from premises (QWED DSL) |
 | SQL | SQLGlot | Query structure, destructive statements, injection patterns, schema |
 | Code | Python AST and lists | Python: admits only listed standard-library modules and module names, listed builtins and listed special attributes, with no attribute's value read by a name made at run time; other languages: dangerous calls and patterns |
 | Schema | JSON Schema | Structure of JSON output |
 | Symbolic | CrossHair, in the Docker sandbox | Searches for counterexamples; returns `UNVERIFIABLE` or `BLOCKED`, not proofs |
 
-CrossHair imports, and so executes, the code it analyses, so the Symbolic engine runs it only inside the Docker sandbox, with no network, a read-only filesystem and an unprivileged user. Build the image with `docker build -t qwed-crosshair-sandbox:0.0.101 docker/crosshair-sandbox` (or set `QWED_CROSSHAIR_IMAGE`); without Docker or the image, the engine returns `BLOCKED` and never runs the code on the host.
+CrossHair imports, and so executes, the code it analyses, so the Symbolic engine runs it only inside the Docker sandbox, with no network, a read-only filesystem and an unprivileged user. Build the image with `docker build -t qwed-crosshair-sandbox:0.0.114 docker/crosshair-sandbox` (or set `QWED_CROSSHAIR_IMAGE`); without Docker or the image, the engine returns `BLOCKED` and never runs the code on the host. crosshair-tool publishes Linux wheels for x86-64 only and the image has no compiler, so the build fails on an ARM64 host; there, add `--platform linux/amd64`, which needs Docker to emulate x86-64.
 
 The Stats engine executes statistical code in a sandbox and returns `UNVERIFIABLE`: running code successfully is not treated as verification ([#298](https://github.com/QWED-AI/qwed-verification/issues/298)). SecureCodeExecutor runs code; it does not verify it.
 
 **Policy guards** apply deterministic rules and return block or hold decisions, never `VERIFIED`: SystemGuard (shell commands, file paths), ConfigGuard (secrets in configuration), RAGGuard (retrieved context), MCPPoisonGuard (MCP tool definitions), ExfiltrationGuard (outbound data), SelfInitiatedCoTGuard (reasoning flow), SovereigntyGuard (data residency and routing), StartupHookGuard (startup hooks), ProcessVerifier (process milestones such as IRAC).
 
-**Advisory engines** add signals for review: Fact (TF-IDF and entity matching), Graph, Image, Reasoning and Consensus. Heuristic and model-based results are recorded as `advisory_checks`. Graph, Image and Consensus can return `VERIFIED` only on a deterministic sub-path that carries a `proof_ref`.
+**Advisory engines** add signals for review: Fact (TF-IDF and entity matching), Graph, Image, Reasoning and Consensus. Heuristic and model-based results are recorded as `advisory_checks`. Graph and Image can return `VERIFIED` only on a deterministic sub-path that carries a `proof_ref`. `/verify/consensus` is advisory only: its engines decide a model's translations of the question, so it returns `UNVERIFIABLE` or `BLOCKED` with `advisory_only: true`, never `VERIFIED`, in every mode.
 
 ## GitHub Action
 
 ```yaml
-- uses: QWED-AI/qwed-verification@v10.0.0
+- uses: QWED-AI/qwed-verification@v16.0.0
   with:
     action: scan-secrets        # or scan-code, verify-shell
     paths: "**/*.py,**/*.env"
@@ -216,6 +231,14 @@ A passing scan means no known dangerous pattern was found, not that the code is 
 With `output_format: sarif` the action writes `qwed-results.sarif`; add [`github/codeql-action/upload-sarif`](https://github.com/github/codeql-action) to show the findings in the Security tab. The `verify` action calls a QWED API and needs `api_key` and a reachable server.
 
 [QWED Security](https://github.com/marketplace/qwed-security) is a separate GitHub App built on QWED that checks pull requests.
+
+## Dashboard
+
+[QWED Dashboard](https://github.com/QWED-AI/qwed-dashboard) is an open-source web app for your QWED server: sign-in, API keys, members, agents, an overview, the decision ledger, and each record with its attestation and audit chain checks. It shows what the server stored and never works out a verdict or an admission itself. It needs qwed-verification 9.0.0 or later, and signs in with the owner account that `qwed init` creates. Try it with sample data at [demo.qwedai.tech](https://demo.qwedai.tech); the sample data stays in your browser.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/QWED-AI/qwed-dashboard/v0.2.0/docs/media/qwed-dashboard-demo.gif" alt="QWED Dashboard with sample data: signing in, the Overview, the decision ledger, and a BLOCKED record with its checks" width="800">
+</p>
 
 ## Domain packages
 

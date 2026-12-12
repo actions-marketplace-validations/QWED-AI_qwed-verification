@@ -308,7 +308,7 @@ def live(isolated_audit_chain, monkeypatch):
     api_main.app.dependency_overrides[api_main.get_current_tenant] = lambda: tenant
     api_main.app.dependency_overrides[api_main.get_session] = _mock_session
     monkeypatch.setattr(api_main, "check_rate_limit", lambda *a, **k: None)
-    client = QWEDClient(api_key="k", base_url="http://testserver")
+    client = QWEDClient(api_key="k", base_url="https://testserver")
     client._client = TestClient(api_main.app)
     try:
         yield client
@@ -334,7 +334,7 @@ def test_the_client_refuses_a_live_answer_whose_proof_ref_was_changed(live):
 
 def _client_with_cached(jwks_cached, age, handler):
     """A client holding ``jwks_cached`` as fetched ``age`` seconds ago."""
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     client._jwks = jwks_cached
     client._jwks_fetched_at = client._jwks_attempted_at = time.monotonic() - age
@@ -474,7 +474,7 @@ def test_a_slow_failure_is_shared_for_the_full_30_seconds(server, monkeypatch):
         return httpx.Response(503)
 
     monkeypatch.setattr(client_module, "time", types.SimpleNamespace(monotonic=lambda: now[0], time=time.time))
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     answer = {"attestation": _token(service), "proof_ref": PROOF}
 
@@ -558,22 +558,35 @@ def test_the_client_checks_the_answer_before_fetching_keys(answer):
 
 
 def test_the_client_takes_only_a_result_or_a_response_dict():
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
 
     with pytest.raises(TypeError):
         client.verify_attestation("a token on its own")
 
 
-def test_a_consensus_answer_keeps_its_token():
-    # verify_consensus builds its result by hand; it carries the token too
-    # (#512 review).
+def test_a_consensus_answer_carries_no_token():
+    # Consensus is advisory (#633): a token from a server that still signs
+    # one is not carried, in the result or the response copy it holds, so
+    # the answer cannot be checked as attested.
     data = {"meets_requirement": True, "status": "VERIFIED", "attestation": "t", "proof_ref": PROOF}
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
-    client._client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=data)))
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json=data)
+
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
 
     result = client.verify_consensus("2+2")
 
-    assert (result.attestation, result.proof_ref) == ("t", PROOF)
+    assert (result.attestation, result.proof_ref, result.admission) == (None, None, None)
+    assert "attestation" not in result.result
+    assert "proof_ref" not in result.result
+    for answer in (result, result.result):
+        with pytest.raises(AttestationError, match="^no "):
+            client.verify_attestation(answer)
+    assert calls == ["/verify/consensus"]
 
 
 def test_the_client_reuses_the_jwks_within_its_lifetime(server):
@@ -584,7 +597,7 @@ def test_the_client_reuses_the_jwks_within_its_lifetime(server):
         calls.append(request.url.path)
         return httpx.Response(200, json=jwks)
 
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     answer = {"attestation": _token(service), "proof_ref": PROOF}
 
@@ -598,7 +611,7 @@ def test_the_async_client_verifies_too(server):
     service, jwks = server
 
     async def run():
-        async with QWEDAsyncClient(api_key="k", base_url="http://qwed.test") as client:
+        async with QWEDAsyncClient(api_key="k", base_url="https://qwed.test") as client:
             await client._client.aclose()
             client._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=jwks)))
             return await client.verify_attestation({"attestation": _token(service), "proof_ref": PROOF}, query=QUERY)
@@ -610,7 +623,7 @@ def _async_run(jwks_cached, age, handler, call):
     """Run ``call(client)`` on an async client holding ``jwks_cached`` as
     fetched ``age`` seconds ago."""
     async def run():
-        async with QWEDAsyncClient(api_key="k", base_url="http://qwed.test") as client:
+        async with QWEDAsyncClient(api_key="k", base_url="https://qwed.test") as client:
             await client._client.aclose()
             client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
             client._jwks = jwks_cached
@@ -737,7 +750,7 @@ def test_a_failed_async_fetch_is_shared_for_30_seconds(server):
 
 
 def test_the_async_client_needs_its_context_to_fetch_keys():
-    client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDAsyncClient(api_key="k", base_url="https://qwed.test")
 
     fetch = client.get_jwks()
 
@@ -745,9 +758,18 @@ def test_the_async_client_needs_its_context_to_fetch_keys():
         asyncio.run(fetch)
 
 
-def test_an_async_consensus_answer_keeps_its_token():
+def test_an_async_consensus_answer_carries_no_token():
     data = {"meets_requirement": True, "status": "VERIFIED", "attestation": "t", "proof_ref": PROOF}
 
-    result = _async_run(None, 0, lambda r: httpx.Response(200, json=data), lambda client: client.verify_consensus("2+2"))
+    async def call(client):
+        result = await client.verify_consensus("2+2")
+        for answer in (result, result.result):
+            with pytest.raises(AttestationError, match="^no "):
+                await client.verify_attestation(answer)
+        return result
 
-    assert (result.attestation, result.proof_ref) == ("t", PROOF)
+    result = _async_run(None, 0, lambda r: httpx.Response(200, json=data), call)
+
+    assert (result.attestation, result.proof_ref, result.admission) == (None, None, None)
+    assert "attestation" not in result.result
+    assert "proof_ref" not in result.result

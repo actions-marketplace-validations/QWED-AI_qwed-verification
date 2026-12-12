@@ -83,20 +83,42 @@ def _document(diagnostic=None, attestation_token=None):
     return create_verification_context_from_diagnostic(payload, tenant=TENANT, session=None)
 
 
-def _admitted():
+SAFE_CODE = "x = 1" + chr(10)
+
+
+def _real_document(admission=None):
+    """A document for a real verdict of the code engine. Since #733 a VERIFIED
+    diagnostic stands only if the engine reproduces it, so a token made by
+    hand for an engine that cannot be run again gives a BLOCKED document.
+    ``admission``: what the verdict's token signs."""
+    from qwed_new.core.code_verifier import CodeVerifier
+
+    verdict = CodeVerifier().verify_code(SAFE_CODE, language="python")
     issued = create_verification_attestation(
-        status="VERIFIED", verified=True, engine="stats", query=QUERY, proof_hash=PROOF, admission="ADMIT",
+        status="VERIFIED", verified=True, engine="code", query=SAFE_CODE, proof_hash=verdict.proof_ref, admission=admission,
+        proof_encoding=verdict.proof_encoding,
     )
-    return _document({"status": "VERIFIED", "agent_message": "m", "proof_ref": PROOF}, issued.token)
+    assert issued.is_issued, issued.error
+    payload = DiagnosticVerificationContextRequest(
+        query=SAFE_CODE,
+        verifier="TestVerifier",
+        diagnostic={"status": "VERIFIED", "agent_message": "m", "proof_ref": verdict.proof_ref},
+        attestation_token=issued.token,
+    )
+    document = create_verification_context_from_diagnostic(payload, tenant=TENANT, session=None)
+    assert document["verdict"] == "VERIFIED"
+    assert document["context"]["decision"]["admission"] == ("ADMIT" if admission == "ADMIT" else "DENY")
+    return document
+
+
+def _admitted():
+    return _real_document("ADMIT")
 
 
 def _forged_admit():
     """The forgery #319 is about: a signed DENY document made ADMIT, with
     its proof_ref recomputed, which anyone can do. It still resolves."""
-    issued = create_verification_attestation(
-        status="VERIFIED", verified=True, engine="stats", query=QUERY, proof_hash=PROOF,
-    )
-    document = _document({"status": "VERIFIED", "agent_message": "m", "proof_ref": PROOF}, issued.token)
+    document = _real_document()
     document["context"]["decision"]["admission"] = "ADMIT"
     document["context"]["evidence"]["proof_ref"] = compute_document_proof_ref(document)
     return document
@@ -244,7 +266,7 @@ def test_the_cli_takes_one_source_of_keys(tmp_path, jwks):
     document = _write(tmp_path, "doc.json", _admitted())
     keys = _write(tmp_path, "jwks.json", jwks)
 
-    exit_code, output = _run("validate", "--jwks-file", keys, "--server", "http://qwed.test", document)
+    exit_code, output = _run("validate", "--jwks-file", keys, "--server", "https://qwed.test", document)
 
     assert exit_code == 2
     assert "not both" in output
@@ -270,8 +292,8 @@ def test_the_cli_fetches_the_servers_keys(tmp_path, jwks, monkeypatch):
 
     monkeypatch.setattr(httpx, "get", get)
 
-    assert _run("resolve", "--server", "http://qwed.test/", document) == (0, {"resolved": True})
-    assert fetched == ["http://qwed.test/.well-known/jwks.json"]
+    assert _run("resolve", "--server", "https://qwed.test/", document) == (0, {"resolved": True})
+    assert fetched == ["https://qwed.test/.well-known/jwks.json"]
 
 
 @pytest.mark.parametrize("failure", [
@@ -282,7 +304,7 @@ def test_the_cli_reports_server_keys_it_cannot_fetch(tmp_path, fresh_service, mo
     document = _write(tmp_path, "doc.json", _admitted())
     monkeypatch.setattr(httpx, "get", lambda url, **kwargs: failure(url))
 
-    assert _run("resolve", "--server", "http://qwed.test", document) == (
+    assert _run("resolve", "--server", "https://qwed.test", document) == (
         1, {"resolved": False, "error": "attestation_keys_unavailable"},
     )
 
@@ -295,7 +317,7 @@ def test_the_cli_reports_a_server_it_cannot_reach(tmp_path, fresh_service, monke
 
     monkeypatch.setattr(httpx, "get", unreachable)
 
-    assert _run("validate", "--server", "http://qwed.test", document) == (
+    assert _run("validate", "--server", "https://qwed.test", document) == (
         1, {"valid": False, "error": "attestation_keys_unavailable"},
     )
 
@@ -348,8 +370,8 @@ def test_over_http_a_document_the_server_issued_is_checked_end_to_end(api, tmp_p
     monkeypatch.setattr(httpx, "get", lambda url, **kwargs: api.get(httpx.URL(url).path))
     path = _write(tmp_path, "doc.json", document)
 
-    assert _run("validate", "--server", "http://testserver", path) == (0, {"valid": True})
-    assert _run("validate", "--server", "http://testserver", _write(tmp_path, "forged.json", forged)) == (
+    assert _run("validate", "--server", "https://testserver", path) == (0, {"valid": True})
+    assert _run("validate", "--server", "https://testserver", _write(tmp_path, "forged.json", forged)) == (
         1, {"valid": False, "error": "attestation_invalid"},
     )
 
@@ -439,7 +461,7 @@ def test_both_key_sources_are_refused_even_without_the_check(tmp_path, jwks, com
     keys = _write(tmp_path, "jwks.json", jwks)
 
     exit_code, output = _run(
-        command, "--no-require-attestation", "--jwks-file", keys, "--server", "http://qwed.test", document,
+        command, "--no-require-attestation", "--jwks-file", keys, "--server", "https://qwed.test", document,
     )
 
     assert exit_code == 2
@@ -544,7 +566,7 @@ def test_server_keys_too_deep_to_parse_are_unavailable(tmp_path, fresh_service, 
     )
     monkeypatch.setattr(httpx.Response, "json", _too_deep)
 
-    assert _run("validate", "--server", "http://qwed.test", document) == (
+    assert _run("validate", "--server", "https://qwed.test", document) == (
         1, {"valid": False, "error": "attestation_keys_unavailable"},
     )
 
@@ -559,7 +581,7 @@ def test_keys_nested_100000_deep_are_refused_on_any_platform(tmp_path, fresh_ser
         httpx, "get",
         lambda url, **kwargs: httpx.Response(200, content=_DEEP.encode(), request=httpx.Request("GET", url)),
     )
-    option = ["--jwks-file", str(keys)] if source == "file" else ["--server", "http://qwed.test"]
+    option = ["--jwks-file", str(keys)] if source == "file" else ["--server", "https://qwed.test"]
 
     assert _run("resolve", *option, document) in (
         (1, {"resolved": False, "error": "attestation_keys_unavailable"}),

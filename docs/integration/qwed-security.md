@@ -56,10 +56,26 @@ supplies; it does not vouch for it. The document's verdict is the
 diagnostic's status (a `VERIFIED` one needs an attestation token that binds
 the status, `proof_ref` and query, or the document is `BLOCKED`). The
 caller's message and developer fields are kept under
-`developer_fields.caller_supplied` and decide nothing. The admission is
-`DENY` unless that token also signs `ADMIT` (`qwed.admission`), the server's
-own admission of the verdict: then the document is `ADMIT`. Every document
-it returns is v1.1, signed by the server (`attestation`).
+`developer_fields.caller_supplied` and decide nothing.
+
+The token records the decision; it does not take the place of the check, so
+a signature alone vouches for nothing. For a `VERIFIED` diagnostic whose
+token checks out, the engine that signed it is run again on the query:
+
+- It reproduces the verdict (`VERIFIED`, the same `proof_ref`): the document
+  is `VERIFIED` and names the engine as its verifier. Its admission is
+  `ADMIT` if the token also signs `ADMIT` (`qwed.admission`) and the
+  admission rule admits the fresh result, and `DENY` otherwise.
+- It does not, or cannot be run again: the document is `BLOCKED`, and
+  records what the token attests (`attested_proof_ref`,
+  `attested_admission`).
+
+Maths, code and SQL can be run again, with the inputs the engine had besides
+the query in `engine_inputs` (`schema_ddl` and `dialect` for SQL, `language`
+for code, `context` for maths); a verdict of any other engine cannot.
+`developer_fields.reverification` says which engine was asked and what came
+of it. Every document the route returns is v1.1, signed by the server
+(`attestation`).
 
 `QWEDClient.validate_verification_context(...)` and
 `QWEDClient.resolve_verification_context(...)` verify that attestation
@@ -85,7 +101,10 @@ Other SDKs MUST:
    `spec_version` (v1.0 or v1.1).
 2. Derive and resolve `proof_ref` using the normative canonical encoding.
 3. Reject unpaired UTF-16 surrogates, non-string object keys, non-finite numbers,
-   and integers that do not round-trip through IEEE-754 doubles.
+   integers that do not round-trip through IEEE-754 doubles, and, in JSON text,
+   a key named twice in one object (#773). The vectors in
+   `sdk-fixtures/encoding/canonical-json.json` are the test: every `encodes`
+   entry must give its `canonical` text, and every `refuses` entry must be refused.
 4. Fail closed on any validation or resolution error.
 5. Never admit execution/shipping unless `admission == "ADMIT"`.
 6. Verify a v1.1 document's `attestation` as spec v1.1 §4 describes before

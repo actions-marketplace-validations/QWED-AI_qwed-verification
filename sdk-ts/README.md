@@ -152,11 +152,49 @@ if (result.attestation) {
 }
 ```
 
+The `proof_ref` is SHA-256 of the engine's evidence in the canonical encoding of the Verification Context spec (v1.0, section 3.3) when the token's `qwed.proof_encoding` is `canonical-json-1`; a token without that claim has one from Python's `json.dumps(evidence, sort_keys=True)` (evidence that encoding cannot hold, and tokens issued before it), except a natural-language maths token issued before it, whose `proof_ref` is SHA-256 of `str(evidence)`, a Python dict repr. A proof an engine already holds as text (the agent-state guard's committed bytes) is hashed as that text.
+
+### Rebuild a `proof_ref`
+
+When the token names `canonical-json-1`, rebuild the `proof_ref` from the evidence instead of trusting it (#773):
+
+```typescript
+import { proofRefOfJsonText, statementHash, PROOF_ENCODING } from '@qwed-ai/sdk';
+
+// Only a proof_ref in this encoding can be rebuilt here; refuse any other.
+if (claims.qwed.proof_encoding !== PROOF_ENCODING) {
+  throw new Error('the token names no encoding this check rebuilds');
+}
+let rebuilt: string;
+if (row) {
+  // An audit row's proof_evidence is already the canonical text: hash it as it is.
+  rebuilt = await statementHash(row.proof_evidence);
+} else if (evidenceJson !== undefined) {
+  // Evidence you hold as ordinary JSON text: encode it, then hash (throws CanonicalJsonError).
+  rebuilt = await proofRefOfJsonText(evidenceJson);
+} else {
+  throw new Error('no evidence to rebuild the proof_ref from');
+}
+if (rebuilt !== claims.qwed.proof_hash) {
+  throw new Error('the evidence is not what the token signed');
+}
+```
+
+`statementHash(text)` is `sha256:<hex>` of the text's UTF-8 bytes, nothing more.
+
+- `canonicalJsonOfText(text)` reads JSON text as the server does, and `canonicalJson(value)` encodes a JavaScript value: keys sorted by UTF-16 code units, no whitespace, non-ASCII kept as it is (no Unicode normalization), numbers as RFC 8785 writes them (`1.0` is `1`, `-0` is `0`). `computeProofRef(value)` and `proofRefOfJsonText(text)` return `sha256:<hex>` of it.
+- Read text with `canonicalJsonOfText`, not `JSON.parse`: `JSON.parse` keeps the last value of a key named twice and reads `9007199254740993` as `9007199254740992`, so it would hash text that says something else.
+- Anything the encoding cannot hold is refused with `CanonicalJsonError` (its `reason`): a number that is not finite, an integer no double holds exactly, a lone UTF-16 surrogate, a key named twice in one object, text that is not JSON, or a value JSON has not (`undefined`, a `Date`, a `Map`, a cycle). It is never encoded another way.
+- Hash stored canonical text, such as an audit row's `proof_evidence`, as it is: read back, the canonical encoding of 2^64 (`18446744073709552000`) is an integer no double holds exactly, and is refused.
+- A token without `qwed.proof_encoding` has a `proof_ref` in the earlier, Python-specific encoding: these functions do not rebuild it. A `proof_ref` is a commitment under its encoding, not an identifier to compare across encodings ([ADR-006](../docs/adr/ADR-006-proof-ref-versioned-commitment.md)).
+
 To verify offline, or against keys you pinned, call
 `verifyAttestation(token, jwks, { proofRef, query, admission })` with the JWKS you
 hold. A failure throws `AttestationError`. A token says the server reached
 the verdict; whether to act on it is still `isAdmitted(result)`.
 `parseAttestation` only decodes a token, without checking it.
+
+A token lives for 24 hours by default (30 days at most). To check one kept with a record after it has expired, give `at` (Unix seconds, or a `Date`), the record's time: the token must have been issued by then and not yet expired then, and the time cannot be later than now; everything else is checked as usual. The leeway widens the token's bounds, as it does for the current time: a token that expired within the leeway of that time still verifies. Take the time from the record itself (an audit row's `timestamp`, which the audit chain covers), never from the token or from whoever hands it to you. The key that signed it must still be in the JWKS you give: run the server with a configured signing key (`QWED_SIGNING_KEY`, the same on every replica), since an ephemeral one is replaced on every restart, and save the server's JWKS before you rotate that key (#578).
 
 ## Agent Verification
 
@@ -242,11 +280,11 @@ const client = new QWEDClient({
 
 ## Building from source
 
-Working on the SDK itself needs Node 24. The dev toolchain declares
+Working on the SDK itself needs Node 26. The dev toolchain declares
 `eslint` 10 (`^20.19.0 || ^22.13.0 || >=24`) and `vitest` 5
 (`^22.12.0 || ^24.0.0 || >=26.0.0`, peer `@types/node ^22 || >=24`):
-Node 24 satisfies both, and matches CI (`sdk-tests.yml`) and
-`@types/node ^24`. Node 21, Node 23, and Node 25 are outside the
+Node 26 satisfies both, and matches CI (`sdk-tests.yml`) and
+`@types/node ^26`. Node 21, Node 23, and Node 25 are outside the
 vitest range, so they are not supported for development.
 
 That is a build-tooling floor, not a runtime one. The published package keeps

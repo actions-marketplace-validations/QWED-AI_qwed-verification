@@ -19,7 +19,8 @@ import hashlib
 import logging
 from collections import Counter
 
-from qwed_new.providers.base import ProviderConfigError
+from qwed_new.core.failure_cause import diagnostic_for_exception
+from qwed_new.providers.base import ProviderConfigError, TranslationRefused
 
 from qwed_new.core.diagnostics import (
     AdvisoryCheck,
@@ -27,6 +28,7 @@ from qwed_new.core.diagnostics import (
     aggregate_batch_diagnostic,
 )
 
+from .translation_record import Translation, translation_of, with_translations
 from .verification_context import VerificationContextDocument
 
 logger = logging.getLogger(__name__)
@@ -141,7 +143,29 @@ class FactVerifier:
         Returns:
             DiagnosticResult — VERIFIED for deterministic SUPPORTED/REFUTED,
             UNVERIFIABLE for NEUTRAL/INSUFFICIENT_EVIDENCE, BLOCKED on error.
+
+        The model's advisory names the provider and model that gave it
+        (#585), and the result carries it for the audit row (#578). The
+        verdict is the deterministic one, so the result's own fields name
+        no model.
         """
+        translations: List[Translation] = []
+        return with_translations(
+            self._verify_fact(claim, context, provider, min_confidence, translations),
+            translations,
+            provenance=False,
+        )
+
+    def _verify_fact(
+        self,
+        claim: str,
+        context: str,
+        provider: Optional[str],
+        min_confidence: float,
+        translations: List[Translation],
+    ) -> DiagnosticResult:
+        """``verify_fact``'s verdict. The model's advisory, where one is
+        asked for, is added to ``translations``."""
         if not claim or not context:
             return DiagnosticResult.unverifiable(
                 "Empty claim or context provided",
@@ -198,29 +222,11 @@ class FactVerifier:
             )
 
         # Step 8: LLM fallback is advisory-only (fixes #133), confidence-gated
-        llm_advisory = None
-        provider_config_error: Optional[ProviderConfigError] = None
+        refusal = None
         if confidence < min_confidence and self.use_llm_fallback and provider:
             methods_used.append({"name": "llm_fallback", "advisory_only": True})
-            try:
-                llm_result = self._llm_fallback(claim, context, provider)
-            except ProviderConfigError as e:
-                # The provider the request names cannot run (an unknown name,
-                # or no model): the setting to fix, not a provider failure.
-                logger.warning("Fact advisory stopped: %s", e)
-                provider_config_error = e
-                llm_result = None
-            if llm_result:
-                llm_advisory = AdvisoryCheck(
-                    name="llm_fallback",
-                    constraint_id="fact_verifier.llm_advisory_only",
-                    details={
-                        "llm_verdict": llm_result.get("verdict"),
-                        "llm_confidence": llm_result.get("confidence"),
-                        "llm_reasoning": llm_result.get("reasoning"),
-                        "advisory_only": True,
-                    }
-                )
+            llm_advisory, refusal = self._llm_advisory(claim, context, provider, translations)
+            if llm_advisory:
                 advisory_checks.append(llm_advisory)
 
         developer_fields: Dict[str, Any] = {
@@ -238,12 +244,13 @@ class FactVerifier:
             ],
             "scores": {k: round(v, 3) for k, v in scores.items()},
         }
-        if provider_config_error is not None:
+        if refusal is not None:
             # The request is refused rather than answered without the advisory
-            # it asked for. Its message carries nothing from a provider, and
-            # what the deterministic pass computed is kept.
-            developer_fields["constraint_id"] = "fact_verifier.provider_config_error"
-            return DiagnosticResult.blocked(str(provider_config_error), developer_fields)
+            # it asked for, with its cause's verdict, as on every route (#519):
+            # no model configured is UNVERIFIABLE, a refused claim or context
+            # BLOCKED. Its message carries nothing from a provider, and what
+            # the deterministic pass computed is kept.
+            return diagnostic_for_exception(refusal, developer_fields)
         if advisory_checks:
             developer_fields["advisory_checks"] = advisory_checks
 
@@ -623,8 +630,9 @@ class FactVerifier:
         """
         Use LLM as last resort when deterministic methods are insufficient.
 
-        A provider failure gives no advisory (None). ProviderConfigError is
-        raised: the provider cannot run as selected, which the caller must see.
+        A provider failure gives no advisory (None). ProviderConfigError and
+        TranslationRefused are raised: the provider cannot run as selected, or
+        the claim or context was refused (#632), which the caller must see.
         """
         try:
             if self._translator is None:
@@ -632,11 +640,55 @@ class FactVerifier:
                 self._translator = TranslationLayer()
             
             return self._translator.verify_fact(claim, context, provider=provider)
-        except ProviderConfigError:
+        except (ProviderConfigError, TranslationRefused):
             raise
         except Exception:
             return None
-    
+
+    def _llm_advisory(
+        self, claim: str, context: str, provider: str, translations: List[Translation]
+    ) -> Tuple[Optional[AdvisoryCheck], Optional[ValueError]]:
+        """The model advisory, or why the request is refused instead.
+
+        Returns ``(advisory, None)``, the advisory None when the provider
+        failed; or ``(None, refused)`` when the request is refused rather
+        than answered without the advisory it asked for (#519 names the
+        cause from the exception). An
+        advisory names the provider and model that gave it (#585), and is
+        added to ``translations`` (#578).
+        """
+        try:
+            llm_result = self._llm_fallback(claim, context, provider)
+        except ProviderConfigError as e:
+            # The provider the request names cannot run (an unknown name,
+            # or no model): the setting to fix, not a provider failure.
+            logger.warning("Fact advisory stopped: %s", e)
+            return None, e
+        except TranslationRefused as e:
+            # The claim or context was refused before the model saw it (#632).
+            logger.warning("Fact advisory refused: %s", e)
+            return None, e
+        if llm_result is None:
+            return None, None
+        # Read on this thread, right after the call (#585). An empty answer
+        # is kept too: it is what the model returned (#578).
+        translation = translation_of(self._translator, "fact", llm_result, provider)
+        translations.append(translation)
+        if not llm_result:
+            return None, None
+        provenance = translation.provenance()
+        return AdvisoryCheck(
+            name="llm_fallback",
+            constraint_id="fact_verifier.llm_advisory_only",
+            details={
+                "llm_verdict": llm_result.get("verdict"),
+                "llm_confidence": llm_result.get("confidence"),
+                "llm_reasoning": llm_result.get("reasoning"),
+                "advisory_only": True,
+                **provenance,
+            }
+        ), None
+
     # =========================================================================
     # Utilities
     # =========================================================================

@@ -12,7 +12,6 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from qwed.guards.attestation_guard import AttestationGuard
 from qwed_sdk.cache import VerificationCache
 from qwed_new.api import main as api_main
 from qwed_new.core.agent_service import AgentService
@@ -58,7 +57,9 @@ def test_cache_print_stats_uses_plain_fallback_when_qwed_local_import_fails(monk
 
 def test_consensus_helper_fallbacks_and_failures(monkeypatch):
     _block_import(monkeypatch, ["qwed_new.core.translator"])
-    sys.modules.pop("qwed_new.core.translator", None)
+    # Restored after the test: a later import would otherwise make a second
+    # translator module, which tests that patch it by name never reach.
+    monkeypatch.delitem(sys.modules, "qwed_new.core.translator", raising=False)
 
     verifier = ConsensusVerifier()
 
@@ -68,9 +69,8 @@ def test_consensus_helper_fallbacks_and_failures(monkeypatch):
 
     with pytest.raises(ValueError, match="Verification code generation failed"):
         verifier._generate_verification_code("What is 2 plus 2?")
-
-    with pytest.raises(ValueError, match="Logic translation failed"):
-        verifier._model_as_logic("If A then B")
+    # The Z3 engine translates through the DSL bridge since #659; its
+    # failures are tested in tests/test_issue_633_659_consensus_advisory.py.
 
 
 def test_logic_verifier_unsat_explanation_falls_back_when_core_lookup_fails():
@@ -434,24 +434,3 @@ def test_verify_math_returns_symbolic_result_for_non_numeric_expression(monkeypa
     assert result["is_valid"] is False
     assert result["is_symbolic"] is True
     assert result["simplified"] == "x + 1"
-
-
-def test_attestation_guard_requires_secret(monkeypatch):
-    monkeypatch.delenv("QWED_ATTESTATION_SECRET", raising=False)
-
-    with pytest.raises(ValueError, match="Refusing insecure fallback secret"):
-        AttestationGuard()
-
-
-def test_attestation_guard_uses_injected_timestamp(monkeypatch):
-    monkeypatch.setenv("QWED_ATTESTATION_SECRET", "x" * 16)
-    guard = AttestationGuard()
-
-    token = guard.sign_verification(
-        "what is 2+2?",
-        {"verified": True},
-        timestamp=123.0,
-    )
-    payload = guard.verify_attestation(token)
-
-    assert payload["timestamp"] == 123.0

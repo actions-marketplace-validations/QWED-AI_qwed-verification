@@ -26,7 +26,7 @@ const now = Math.floor(Date.now() / 1000);
 const header = { alg: 'ES256', typ: 'qwed-attestation+jwt', kid: KID };
 const claims = {
     iss: sdk.DEFAULT_ISSUER, sub: hash, iat: now, exp: now + 60, jti: 'att_smoke',
-    qwed: { result: { status: 'VERIFIED' }, query_hash: hash, proof_hash: PROOF },
+    qwed: { version: '1.0', result: { status: 'VERIFIED' }, query_hash: hash, proof_hash: PROOF },
 };
 const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(claims))}`;
 const signature = await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, Buffer.from(input));
@@ -39,5 +39,18 @@ if (await sdk.statementHash(QUERY) !== hash) {
 const verified = await sdk.verifyAttestation(token, jwks, { proofRef: PROOF, query: QUERY });
 if (verified.qwed.proof_hash !== PROOF) {
     throw new Error('verifyAttestation returned the wrong claims');
+}
+// #773: the canonical encoding and its proof_ref (BigInt, the reader, the
+// node:crypto fallback for the hash) on the oldest runtime.
+const evidence = '{"b":[1e-7,9007199254740992],"a":"\\u00e9"}';
+const canonical = '{"a":"\u00e9","b":[1e-7,9007199254740992]}';
+if (sdk.canonicalJsonOfText(evidence) !== canonical
+    || await sdk.proofRefOfJsonText(evidence) !== 'sha256:' + createHash('sha256').update(canonical).digest('hex')) {
+    throw new Error('the canonical encoding disagrees');
+}
+let refused = false;
+try { sdk.canonicalJsonOfText('9007199254740993'); } catch (error) { refused = error instanceof sdk.CanonicalJsonError; }
+if (!refused) {
+    throw new Error('an inexact integer was not refused');
 }
 process.stdout.write(`attestation smoke OK on Node ${process.version} (global crypto: ${typeof globalThis.crypto !== 'undefined'})\n`);

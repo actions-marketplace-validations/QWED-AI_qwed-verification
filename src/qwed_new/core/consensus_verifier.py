@@ -1,6 +1,11 @@
 """
 Enterprise Consensus Verifier: Multi-Engine Verification Orchestrator.
 
+Consensus is advisory only (#633): every engine decides a model's translation
+of the question, and the question states no claim of the caller's, so engines
+that agree have not verified anything. A consensus result is UNVERIFIABLE or
+BLOCKED, never VERIFIED, in every mode, and carries ``advisory_only``.
+
 Enhanced Features:
 1. Async parallel execution
 2. Circuit breaker for failing engines
@@ -10,7 +15,7 @@ Enhanced Features:
 """
 
 from typing import List, Dict, Any, Optional, Tuple, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from decimal import Decimal
 import time
@@ -26,7 +31,28 @@ _ENGINE_TIMEOUT_SECONDS = 30
 _CIRCUIT_OPEN_ERROR = "Engine excluded by open circuit breaker"
 import threading
 
-from qwed_new.core.diagnostics import DiagnosticResult, DiagnosticStatus, compute_proof_ref
+from qwed_new.core import math_worker
+from qwed_new.core.diagnostics import DiagnosticResult, DiagnosticStatus
+from qwed_new.core.translation_record import Translation, audit_record, translation_in, translation_of
+from qwed_new.core.z3_thread import run_z3_call_blocking
+from qwed_new.core.failure_cause import (
+    CAUSES,
+    INPUT_REFUSED,
+    NO_PROVIDER,
+    TRANSLATION_CAUSES,
+    TRANSLATION_FAILED,
+    LandedTranslations,
+    cause_of,
+    deadline_after,
+    diagnostic_for,
+    message_for,
+    message_of,
+    nanoseconds,
+    now_ns,
+    wait_out,
+    wait_out_async,
+)
+from qwed_new.providers.base import TranslationRefused
 
 from .verification_context import VerificationContextDocument
 
@@ -37,6 +63,172 @@ _NONE_CONSENSUS_KEY = object()
 # The agreement status of a result only one engine verified (#320): one engine
 # is not a consensus, so the result is BLOCKED.
 NO_INDEPENDENT_VERIFICATION = "no_independent_verification"
+# Every engine stopped before it decided anything, for one translation cause
+# (#519: no provider, or a failed translation): UNVERIFIABLE, with the cause.
+NOT_TRANSLATED = "not_translated"
+# The message of a consensus whose engines agree (#633).
+ADVISORY_MESSAGE = (
+    "Consensus verification is advisory only: engines that agree on the model's "
+    "translation of the question have not verified a claim"
+)
+# The statuses a consensus result may have (#633).
+_ADVISORY_STATUSES = (DiagnosticStatus.UNVERIFIABLE, DiagnosticStatus.BLOCKED)
+
+
+def advisory(result: DiagnosticResult) -> DiagnosticResult:
+    """``result`` as the consensus route returns it (#633): marked
+    ``advisory_only``, and UNVERIFIABLE unless it is UNVERIFIABLE or BLOCKED.
+
+    ``ConsensusResult.to_diagnostic_result`` never returns VERIFIED; this
+    holds the route to that whatever verifier produced the result, so no
+    status reaches the response, the attestation or the audit row as
+    VERIFIED. A result that is let through keeps its message and fields.
+    """
+    fields = {**result.developer_fields, "advisory_only": True}
+    if isinstance(result.status, DiagnosticStatus) and result.status in _ADVISORY_STATUSES:
+        return result.with_audit_record(result.raw_llm_output, developer_fields=fields)
+    # Whatever the result said of the question's meaning, nothing here
+    # checked it.
+    fields.pop("query_semantics_verified", None)
+    return DiagnosticResult.unverifiable(ADVISORY_MESSAGE, developer_fields=fields).with_audit_record(
+        result.raw_llm_output
+    )
+
+
+def stopped_diagnostic(result: Any) -> DiagnosticResult | None:
+    """The verdict of a consensus that stopped before any engine decided
+    (all engines blocked, or a named cause: #519), else None. A named cause
+    has its one verdict, as on every route: no provider or a failed
+    translation is UNVERIFIABLE, a refused question BLOCKED. It reads the
+    result's fields, so any result with them will do."""
+    fields = {
+        "agreement_status": result.agreement_status,
+        "confidence": result.confidence,
+        "engines_used": result.engines_used,
+    }
+    cause = getattr(result, "cause", None)
+    if isinstance(cause, str) and cause in CAUSES:
+        message = getattr(result, "cause_message", None)
+        return diagnostic_for(cause, message if isinstance(message, str) else None, fields)
+    if result.agreement_status == "blocked":
+        return DiagnosticResult.blocked("Consensus verification: all engines blocked", developer_fields=fields)
+    return None
+
+
+def _cause_fields(exc: BaseException, translated: bool) -> dict[str, str | None]:
+    """The named cause an engine's exception stands for (#519), with the
+    message a caller may see for it, as EngineResult fields. Only the
+    translation step names one: once the model has answered, an error is
+    the engine's, the code check's or the sandbox's, and has no cause, so
+    the engine stays BLOCKED, as before."""
+    if translated:
+        return {"cause": None, "cause_message": None}
+    cause = cause_of(exc)
+    return {"cause": cause, "cause_message": message_of(exc, cause)}
+
+
+def _first(translations: List[Translation]) -> Optional[Translation]:
+    """The translation an engine asked for, or None when it got none."""
+    return translations[0] if translations else None
+
+
+def _keep_refused(error: BaseException, translations: Optional[List[Translation]], engine: str) -> None:
+    """Add the output the safety check refused, where ``error`` carries it,
+    to ``translations``: the audit row keeps it (#578)."""
+    refused = translation_in(error)
+    if refused is not None and translations is not None:
+        translations.append(refused.for_engine(engine))
+
+
+class _EngineCall:
+    """A translating engine, with the list of translations this request
+    owns (#578). The engine adds its translation as soon as the model
+    returns, so a timeout or failure branch can still keep it. The list
+    notes when each translation landed, and the call when the engine
+    started, so a timeout reads both as at its deadline (#519)."""
+
+    def __init__(self, method: Callable[[str, List[Translation]], "EngineResult"]):
+        self.method = method
+        self.translations: LandedTranslations = LandedTranslations()
+        self.started_ns: int | None = None
+
+    def __call__(self, query: str) -> "EngineResult":
+        self.started_ns = now_ns()
+        return self.method(query, self.translations)
+
+    def started_before(self, deadline_ns: int) -> bool:
+        """Whether the engine had started by ``deadline_ns``."""
+        started = self.started_ns
+        return started is not None and started < deadline_ns
+
+
+def _snapshot(call: Any) -> Optional[Translation]:
+    """The translation an engine call holds now, for a result built without
+    it (a timeout or failure). A copy, so a worker that finishes later
+    cannot change the result. None for an engine that does not translate."""
+    if isinstance(call, _EngineCall):
+        return _first(list(call.translations))
+    return None
+
+
+def _timed_out(call: Any, deadline_ns: int) -> dict[str, Any]:
+    """``_read_timeout``, read at or after ``deadline_ns`` on a thread that
+    may block: the parallel and sequential paths."""
+    if isinstance(call, _EngineCall):
+        # A wait may end up to its clock's resolution early.
+        wait_out(deadline_ns)
+    return _read_timeout(call, deadline_ns)
+
+
+async def _timed_out_async(call: Any, deadline_ns: int) -> dict[str, Any]:
+    """``_read_timeout``, read at or after ``deadline_ns`` on the event
+    loop, which sleeps out the rest of an early end without blocking: the
+    async collector."""
+    if isinstance(call, _EngineCall):
+        await wait_out_async(deadline_ns)
+    return _read_timeout(call, deadline_ns)
+
+
+def _read_timeout(call: Any, deadline_ns: int) -> dict[str, Any]:
+    """The fields of an engine that ran out of time at ``deadline_ns``: its
+    translation, where it had one, and its cause (#519). A translating
+    engine that had started by the deadline and had no translation by it
+    was still waiting for the model, so it is a failed translation, as a
+    provider call out of time is on every route. An engine that had its
+    translation, and so stopped after it, names no cause, nor does one that
+    does not translate, nor one that had not started (queued behind other
+    work, it asked the model nothing): each stays BLOCKED, as before.
+
+    Both are read as at the deadline, from when the engine started and when
+    its translation landed, not from whether a cancel still reached it: the
+    worker runs on after the deadline, and what it does then, starting or
+    translating, does not change the cause, though a late translation is
+    kept for the audit row (#578). The translation and the in-time check
+    come from one read, so they cannot disagree. The caller reads at or
+    after the deadline (``_timed_out``, ``_timed_out_async``), so a
+    translation that lands in time is counted."""
+    if not isinstance(call, _EngineCall):
+        return {"translation": None}
+    kept, in_time = call.translations.read(deadline_ns)
+    translation = _first(kept)
+    if call.started_before(deadline_ns) and not in_time:
+        return {
+            "translation": translation,
+            "cause": TRANSLATION_FAILED,
+            "cause_message": message_of(TimeoutError(), TRANSLATION_FAILED),
+        }
+    return {"translation": translation}
+
+
+def chain_record(chain: Any) -> Optional[str]:
+    """The audit record (#578) of the translations in a verification chain,
+    or None when no engine had one. An entry that is not an EngineResult
+    carries none."""
+    return audit_record(
+        result.translation
+        for result in chain
+        if isinstance(result, EngineResult) and isinstance(result.translation, Translation)
+    )
 
 
 class VerificationMode(str, Enum):
@@ -64,6 +256,21 @@ class EngineResult:
     success: bool
     error: Optional[str] = None
     status: Optional[str] = None  # DiagnosticStatus value — preserves status through consensus
+    # What the model translated the query into for this engine, with the
+    # provider and model (#578, #585); None when the engine had no translation.
+    # Left out of repr: it is the model's unsanitised output.
+    translation: Optional[Translation] = field(default=None, repr=False)
+    # Why the engine stopped before deciding, where a named cause did (#519:
+    # failure_cause), with the message a caller may see for it.
+    cause: str | None = None
+    cause_message: str | None = None
+
+    def provenance(self) -> Dict[str, Optional[str]]:
+        """The provider and model whose translation this engine decided on,
+        both None when it had none."""
+        if self.translation is None:
+            return {"provider_used": None, "translation_model": None}
+        return self.translation.provenance()
 
 
 @dataclass
@@ -77,35 +284,42 @@ class ConsensusResult:
     total_latency_ms: float
     parallel_execution: bool = False
     status: Optional[DiagnosticStatus] = None  # from _calculate_consensus
-    proof_ref: Optional[str] = None  # Populated for VERIFIED consensus results
-    verified_evidence: Optional[Dict[str, Any]] = None  # evidence used for proof_ref, equals verification_chain at VERIFIED
+    # Always None: consensus is advisory and proves nothing (#633). Kept so
+    # code that reads them keeps working.
+    proof_ref: Optional[str] = None
+    verified_evidence: Optional[Dict[str, Any]] = None
+    # The named cause the consensus stopped for, where one did (#519): a
+    # refused question, or every engine stopped for the same translation
+    # cause. ``cause_message`` is the message a caller may see for it.
+    cause: str | None = None
+    cause_message: str | None = None
+
+    def raw_llm_output(self) -> Optional[str]:
+        """Every engine's translation, as the audit record (#578), or None
+        when no engine had one."""
+        return chain_record(self.verification_chain)
 
     def to_diagnostic_result(self) -> DiagnosticResult:
         """Convert this ConsensusResult to a DiagnosticResult.
 
         This is the canonical path for the /verify/consensus endpoint —
         the conversion logic lives here so the endpoint is a thin wrapper.
+        The result is UNVERIFIABLE or BLOCKED, never VERIFIED, and carries
+        ``advisory_only`` (#633): a status that says VERIFIED, from a
+        result built by hand, is read as UNVERIFIABLE.
         """
         developer_fields: Dict[str, Any] = {
             "agreement_status": self.agreement_status,
             "confidence": self.confidence,
             "engines_used": self.engines_used,
+            "advisory_only": True,
         }
+        if self.cause in CAUSES:
+            return diagnostic_for(self.cause, self.cause_message, developer_fields)
         status_val = self.status.value if isinstance(self.status, DiagnosticStatus) else str(self.status)
         if status_val == DiagnosticStatus.VERIFIED.value:
-            if not self.verified_evidence:
-                # A VERIFIED status without its canonical evidence is a contract
-                # violation — fail closed rather than fabricating a weaker proof.
-                return DiagnosticResult.unverifiable(
-                    "Consensus verification: VERIFIED status missing canonical evidence",
-                    developer_fields=developer_fields,
-                )
-            return DiagnosticResult.verified(
-                "Consensus verification: unanimous",
-                developer_fields=developer_fields,
-                evidence=self.verified_evidence,
-            )
-        elif status_val == DiagnosticStatus.BLOCKED.value:
+            status_val = DiagnosticStatus.UNVERIFIABLE.value
+        if status_val == DiagnosticStatus.BLOCKED.value:
             if self.agreement_status == NO_INDEPENDENT_VERIFICATION:
                 return DiagnosticResult.blocked(
                     "Consensus verification: blocked, as one engine is not a consensus "
@@ -133,10 +347,12 @@ class ConsensusResult:
             return "Consensus verification: no engine results available"
         if self.agreement_status == "all_failed":
             return "Consensus verification: all engines failed"
+        if self.agreement_status == "no_answer":
+            return "Consensus verification: no engine computed an answer"
         if status_val == DiagnosticStatus.UNVERIFIABLE.value and blocked_count > 0:
             return "Consensus verification: incomplete — some engines blocked"
         if status_val == DiagnosticStatus.UNVERIFIABLE.value:
-            return "Consensus verification: support conditions unmet — advisory engines cannot verify claims"
+            return ADVISORY_MESSAGE
         return "Consensus verification: no agreement"
 
 
@@ -304,6 +520,9 @@ class ConsensusVerifier:
     """
     Enterprise Consensus Verification Orchestrator.
     
+    Advisory only (#633): its results are UNVERIFIABLE or BLOCKED, never
+    VERIFIED, however many engines agree.
+
     Features:
     - Parallel async execution of multiple engines
     - Circuit breaker for failing engines
@@ -334,6 +553,11 @@ class ConsensusVerifier:
         "Image": 0.80      # VLM-dependent
     }
     
+    # Engines that decide whether a claim holds rather than compute a value
+    # (#659). One that proves the claim counts as an engine that verified,
+    # but its verdict is not an answer, so it does not vote on the answer.
+    CLAIM_ENGINES = frozenset({"Z3"})
+
     def __init__(
         self,
         max_workers: int = 4,
@@ -352,8 +576,8 @@ class ConsensusVerifier:
         self.max_workers = max_workers
         self.circuit_breaker = CircuitBreaker() if enable_circuit_breaker else None
         
-        # Lazy-loaded engines
-        self._math_verifier = None
+        # Lazy-loaded engines. Maths has none here: it runs in a math worker
+        # (GHSA-hhxx-56wq-4j82).
         self._logic_verifier = None
         self._code_verifier = None
         self._secure_executor = None
@@ -364,13 +588,6 @@ class ConsensusVerifier:
     
     # Lazy loading properties
     @property
-    def math_verifier(self):
-        if self._math_verifier is None:
-            from qwed_new.core.verifier import VerificationEngine
-            self._math_verifier = VerificationEngine()
-        return self._math_verifier
-
-    @property
     def translator(self):
         if self._translator is None:
             from qwed_new.core.translator import TranslationLayer
@@ -379,16 +596,20 @@ class ConsensusVerifier:
     
     @property
     def logic_verifier(self):
+        """The DSL bridge the Z3 engine translates and proves with, as the
+        control plane's logic route does (#659)."""
         if self._logic_verifier is None:
-            from qwed_new.core.logic_verifier import LogicVerifier
-            self._logic_verifier = LogicVerifier()
+            from qwed_new.core.dsl_logic_verifier import DSLLogicVerifier
+            self._logic_verifier = DSLLogicVerifier()
         return self._logic_verifier
     
     @property
     def code_verifier(self):
         if self._code_verifier is None:
             from qwed_new.core.code_verifier import CodeVerifier
-            self._code_verifier = CodeVerifier()
+            from qwed_new.core.secure_code_executor import SANDBOX_BOUND_NAMES
+            # The code runs in the sandbox, with its names bound (GHSA-7xrf).
+            self._code_verifier = CodeVerifier(bound_names=SANDBOX_BOUND_NAMES)
         return self._code_verifier
 
     @property
@@ -440,6 +661,9 @@ class ConsensusVerifier:
             >>> print(result.final_answer)
         """
         start_time = time.time()
+        refused = self._refused(query, start_time)
+        if refused:
+            return refused
         
         # Determine engines to use
         engine_methods = self._select_engines(query, mode)
@@ -451,7 +675,7 @@ class ConsensusVerifier:
             results = self._execute_sequential(query, engine_methods)
         
         # Calculate consensus
-        consensus = self._bound_to_query(self._calculate_consensus(results), query)
+        consensus = self._calculate_consensus(results)
         total_latency = (time.time() - start_time) * 1000
         
         return ConsensusResult(
@@ -463,8 +687,8 @@ class ConsensusVerifier:
             total_latency_ms=total_latency,
             parallel_execution=parallel and len(engine_methods) > 1,
             status=consensus.get("diagnostic_status"),
-            proof_ref=consensus.get("proof_ref"),
-            verified_evidence=consensus.get("verified_evidence"),
+            cause=consensus.get("cause"),
+            cause_message=consensus.get("cause_message"),
         )
     
     # =========================================================================
@@ -492,11 +716,17 @@ class ConsensusVerifier:
             >>> result = await verifier.verify_async("2+2")
         """
         start_time = time.time()
+        # Off the event loop: on a long question the check takes tens of
+        # milliseconds, which would stall every request on this worker (#340).
+        refused = await asyncio.to_thread(self._refused, query, start_time)
+        if refused:
+            return refused
         engine_methods = self._select_engines(query, mode)
 
         results = []
         mono_start_ns = time.monotonic_ns()
-        deadline_ns = mono_start_ns + int(timeout_seconds * 1_000_000_000)
+        # Whole nanoseconds, exactly, as every deadline here (#519).
+        deadline_ns = mono_start_ns + nanoseconds(timeout_seconds)
 
         # #352: a DEDICATED per-call executor sized to the engine list.
         # Every engine starts immediately (nothing ever queues), so a hung
@@ -510,7 +740,7 @@ class ConsensusVerifier:
             for engine_name, method in engine_methods:
                 if self._is_engine_available(engine_name):
                     tasks.append(
-                        (engine_name, loop.run_in_executor(pool, method, query))
+                        (engine_name, loop.run_in_executor(pool, method, query), method)
                     )
                 else:
                     # #352 review: a breaker-rejected engine must surface as
@@ -544,7 +774,7 @@ class ConsensusVerifier:
             # finish naturally but can never affect later requests
             pool.shutdown(wait=False, cancel_futures=True)
 
-        consensus = self._bound_to_query(self._calculate_consensus(results), query)
+        consensus = self._calculate_consensus(results)
         total_latency = (time.time() - start_time) * 1000
 
         return ConsensusResult(
@@ -556,22 +786,52 @@ class ConsensusVerifier:
             total_latency_ms=total_latency,
             parallel_execution=True,
             status=consensus.get("diagnostic_status"),
-            proof_ref=consensus.get("proof_ref"),
-            verified_evidence=consensus.get("verified_evidence"),
+            cause=consensus.get("cause"),
+            cause_message=consensus.get("cause_message"),
         )
+
+    def _refused(self, query: str, start_time: float) -> Optional[ConsensusResult]:
+        """BLOCKED, with no answer, for a question the translation gate
+        refuses (#632), else None.
+
+        It is checked once, before any engine is dispatched, so the refusal
+        does not depend on which engines run or on their breakers: no engine
+        answers a refused question (Stats needs no model and would), and none
+        records it as a failure.
+        """
+        from qwed_new.core.translator import TranslationLayer
+        try:
+            TranslationLayer().screen_question(query)
+        except TranslationRefused:
+            # The screen's reason names the pattern it matched: the
+            # translator's log keeps it, the caller reads the cause's own
+            # message (#519).
+            return ConsensusResult(
+                final_answer=None,
+                confidence=0.0,
+                engines_used=0,
+                agreement_status="blocked",
+                verification_chain=[],
+                total_latency_ms=(time.time() - start_time) * 1000,
+                status=DiagnosticStatus.BLOCKED,
+                # The same cause as on every route (#519).
+                cause=INPUT_REFUSED,
+                cause_message=message_for(INPUT_REFUSED),
+            )
+        return None
 
     def _select_engines(self, query: str, mode: VerificationMode) -> List[Tuple[str, Callable]]:
         """Select engines based on mode and query type."""
         engines = []
         
         # Always include math
-        engines.append(("SymPy", self._verify_with_math))
+        engines.append(("SymPy", _EngineCall(self._verify_with_math)))
         
         if mode in [VerificationMode.HIGH, VerificationMode.MAXIMUM]:
-            engines.append(("Python", self._verify_with_code))
+            engines.append(("Python", _EngineCall(self._verify_with_code)))
         
         if mode == VerificationMode.MAXIMUM:
-            engines.append(("Z3", self._verify_with_logic))
+            engines.append(("Z3", _EngineCall(self._verify_with_logic)))
             
             # Add stats for statistical queries
             query_lower = query.lower()
@@ -592,7 +852,7 @@ class ConsensusVerifier:
         overall limit; the pool is sized to the engine list, so every task
         starts immediately and nothing queues)."""
         results = []
-        for engine_name, task in tasks:
+        for engine_name, task, call in tasks:
             result, failure, timed_out = await self._await_engine(task, deadline_ns)
             if failure is not None:
                 # Engine exception: static result message (QWED str(exc)
@@ -604,16 +864,19 @@ class ConsensusVerifier:
                 results.append(self._blocked_engine_result(
                     engine_name, "engine_error", "Engine execution failed",
                     latency_ms=(time.monotonic_ns() - mono_start_ns) // 1_000_000,
+                    translation=_snapshot(call),
                 ))
                 continue
             if timed_out:
                 # The pool is sized to the engine list, so an unfinished task
-                # at expiry was genuinely running past its budget — record it
-                # with the breaker.
-                results.append(self._blocked_engine_result(
+                # at expiry was genuinely running past its budget: record it
+                # with the breaker now, before the wait below, where the
+                # request can be cancelled, so a timeout seen counts once.
+                blocked = self._blocked_engine_result(
                     engine_name, "timeout", "Timeout",
                     latency_ms=(time.monotonic_ns() - mono_start_ns) // 1_000_000,
-                ))
+                )
+                results.append(replace(blocked, **await _timed_out_async(call, deadline_ns)))
                 continue
             self._record_engine_result(engine_name, result)
             results.append(result)
@@ -655,10 +918,18 @@ class ConsensusVerifier:
             return task.result(), None, False
         return None, exc, False
 
-    def _record_engine_result(self, engine_name: str, result: EngineResult):
-        """Record result with circuit breaker."""
+    def _record_engine_result(self, engine_name: str, result: EngineResult, answered: bool = True):
+        """Record result with circuit breaker.
+
+        The breaker measures engine health, not verdicts (#642), and every
+        tenant shares it. An engine that answered within its time budget is
+        healthy, whatever the answer: a wrong claim, an unsatisfiable model
+        or a question it cannot use is about the question. Only an engine
+        that did not answer, a timeout or an exception it did not handle
+        (``answered=False``, from _blocked_engine_result), is a failure.
+        """
         if self.circuit_breaker:
-            if result.success:
+            if answered:
                 self.circuit_breaker.record_success(engine_name, result.latency_ms)
             else:
                 self.circuit_breaker.record_failure(engine_name)
@@ -667,12 +938,24 @@ class ConsensusVerifier:
     # Execution Methods
     # =========================================================================
     
-    def _blocked_engine_result(self, engine_name: str, method: str, error: str, latency_ms: float = 0, record: bool = True) -> EngineResult:
+    def _blocked_engine_result(
+        self,
+        engine_name: str,
+        method: str,
+        error: str,
+        latency_ms: float = 0,
+        record: bool = True,
+        translation: Optional[Translation] = None,
+        cause: str | None = None,
+        cause_message: str | None = None,
+    ) -> EngineResult:
         """Build a BLOCKED EngineResult and record it with the circuit breaker.
 
         #340: hung engines never complete, so without recording here the
         breaker never opens and every tenant's consensus requests keep
-        degrading until restart.
+        degrading until restart. ``translation`` is what the model returned
+        before the engine stopped, where it had (#578); ``cause`` is the
+        named cause it stopped for, where it is one (#519).
         """
         blocked = EngineResult(
             engine_name=engine_name,
@@ -683,15 +966,19 @@ class ConsensusVerifier:
             success=False,
             error=error,
             status="BLOCKED",
+            translation=translation,
+            cause=cause,
+            cause_message=cause_message,
         )
         if record:
-            self._record_engine_result(engine_name, blocked)
+            self._record_engine_result(engine_name, blocked, answered=False)
         return blocked
 
     def _execute_parallel(self, query: str, engines: List[Tuple[str, Callable]]) -> List[EngineResult]:
         """Execute engines in parallel using thread pool."""
         results = []
         futures = {}
+        calls = dict(engines)
         
         for engine_name, method in engines:
             if self._is_engine_available(engine_name):
@@ -711,6 +998,7 @@ class ConsensusVerifier:
         # outside the inner try, so it escaped as an uncaught HTTP 500 after
         # blocking the caller for the full timeout. Catch it, cancel the
         # not-yet-started futures, and degrade to partial BLOCKED results.
+        deadline_ns = deadline_after(_ENGINE_TIMEOUT_SECONDS)
         try:
             for future in as_completed(futures, timeout=_ENGINE_TIMEOUT_SECONDS):
                 engine_name = futures[future]
@@ -725,6 +1013,7 @@ class ConsensusVerifier:
                 except Exception as e:
                     results.append(self._blocked_engine_result(
                         engine_name, "parallel_execution", str(e),
+                        translation=_snapshot(calls[engine_name]),
                     ))
         except FutureTimeoutError:
             for future, engine_name in futures.items():
@@ -735,6 +1024,7 @@ class ConsensusVerifier:
                     results.append(self._blocked_engine_result(
                         engine_name, "parallel_timeout",
                         f"Engine timed out after {_ENGINE_TIMEOUT_SECONDS}s",
+                        **_timed_out(calls[engine_name], deadline_ns),
                     ))
         
         return results
@@ -750,6 +1040,7 @@ class ConsensusVerifier:
         for engine_name, method in engines:
             if self._is_engine_available(engine_name):
                 future = self._executor.submit(method, query)
+                deadline_ns = deadline_after(_ENGINE_TIMEOUT_SECONDS)
                 try:
                     result = future.result(timeout=_ENGINE_TIMEOUT_SECONDS)
                     self._record_engine_result(engine_name, result)
@@ -759,10 +1050,12 @@ class ConsensusVerifier:
                     results.append(self._blocked_engine_result(
                         engine_name, "sequential_timeout",
                         f"Engine timed out after {_ENGINE_TIMEOUT_SECONDS}s",
+                        **_timed_out(method, deadline_ns),
                     ))
                 except Exception as e:
                     results.append(self._blocked_engine_result(
                         engine_name, "sequential_execution", str(e),
+                        translation=_snapshot(method),
                     ))
             else:
                 results.append(self._blocked_engine_result(
@@ -777,17 +1070,26 @@ class ConsensusVerifier:
     # Engine Methods
     # =========================================================================
     
-    def _verify_with_math(self, query: str) -> EngineResult:
+    def _verify_with_math(self, query: str, translations: Optional[List[Translation]] = None) -> EngineResult:
         """Verify using SymPy math engine."""
         start = time.time()
+        translations = [] if translations is None else translations
+        translated = False
         try:
-            expression, expected = self._parse_math_query(query)
-            result = self.math_verifier.verify_math(expression, expected)
+            expression, expected = self._parse_math_query(query, translations)
+            translated = True
+            # In a math worker, under its time and memory limits: on this
+            # engine thread SymPy held the interpreter lock, and the
+            # consensus deadline stops waiting but cannot stop a thread.
+            result = math_worker.as_engine_result(
+                math_worker.run_math(math_worker.ENGINE_MATH, (expression, expected))
+            )
             latency = (time.time() - start) * 1000
             is_correct = result.get("is_correct", False)
 
             return EngineResult(
                 engine_name="SymPy",
+                translation=_first(translations),
                 method="symbolic_math",
                 result=result.get("calculated_value"),
                 confidence=1.0 if is_correct else 0.0,
@@ -795,21 +1097,11 @@ class ConsensusVerifier:
                 success=is_correct,
                 status="VERIFIED" if is_correct else "UNVERIFIABLE",
             )
-        except ValueError as e:
-            # Translation failure — blocked, not fabricated
-            return EngineResult(
-                engine_name="SymPy",
-                method="symbolic_math",
-                result=None,
-                confidence=0.0,
-                latency_ms=(time.time() - start) * 1000,
-                success=False,
-                error=str(e),
-                status="BLOCKED",
-            )
         except Exception as e:
+            # A failed translation or engine error: blocked, not fabricated.
             return EngineResult(
                 engine_name="SymPy",
+                translation=_first(translations),
                 method="symbolic_math",
                 result=None,
                 confidence=0.0,
@@ -817,18 +1109,23 @@ class ConsensusVerifier:
                 success=False,
                 error=str(e),
                 status="BLOCKED",
+                **_cause_fields(e, translated),
             )
     
-    def _verify_with_code(self, query: str) -> EngineResult:
+    def _verify_with_code(self, query: str, translations: Optional[List[Translation]] = None) -> EngineResult:
         """Verify by executing Python code in the secure Docker sandbox."""
         start = time.time()
+        translations = [] if translations is None else translations
+        translated = False
         try:
-            code = self._generate_verification_code(query)
+            code = self._generate_verification_code(query, translations)
+            translated = True
 
             safety_result = self.code_verifier.verify_code(code)
             if not safety_result.is_verified or safety_result.developer_fields.get("is_valid") is not True:
                 return EngineResult(
                     engine_name="Python", method="code_execution",
+                    translation=_first(translations),
                     result=None, confidence=0.0,
                     latency_ms=(time.time() - start) * 1000, success=False,
                     error=safety_result.agent_message,
@@ -841,6 +1138,7 @@ class ConsensusVerifier:
                     error = SECURE_EXECUTION_REQUIRED
                 return EngineResult(
                     engine_name="Python", method="code_execution",
+                    translation=_first(translations),
                     result=None, confidence=0.0,
                     latency_ms=(time.time() - start) * 1000, success=False,
                     error=error, status="BLOCKED",
@@ -852,6 +1150,7 @@ class ConsensusVerifier:
             # Empirical runtime success disproves (by crashing); it cannot prove (#269).
             return EngineResult(
                 engine_name="Python", method="code_execution",
+                translation=_first(translations),
                 result=output, confidence=0.99,
                 latency_ms=(time.time() - start) * 1000, success=True,
                 status="UNVERIFIABLE",
@@ -859,33 +1158,86 @@ class ConsensusVerifier:
         except Exception as e:
             return EngineResult(
                 engine_name="Python", method="code_execution",
+                translation=_first(translations),
                 result=None, confidence=0.0,
                 latency_ms=(time.time() - start) * 1000, success=False,
                 error=str(e), status="BLOCKED",
+                **_cause_fields(e, translated),
             )
     
-    def _verify_with_logic(self, query: str) -> EngineResult:
-        """Verify using Z3 logic solver."""
-        start = time.time()
-        try:
-            variables, constraints = self._model_as_logic(query)
-            result = self.logic_verifier.verify_logic(variables, constraints)
-            is_sat = result.is_verified
+    # The Z3 engine's status for each verdict prove_from_dsl gives (#659),
+    # and why it is not VERIFIED. Only VALID is VERIFIED: the claim follows
+    # from the constraints, which can all hold. INVALID, VACUOUS and UNKNOWN
+    # are UNVERIFIABLE; a verdict not listed here (ERROR) is BLOCKED.
+    _PROOF_VERDICTS = {
+        "VALID": ("VERIFIED", None),
+        "INVALID": ("UNVERIFIABLE", "The claim does not follow from the constraints: Z3 found a counterexample"),
+        "VACUOUS": ("UNVERIFIABLE", "The constraints cannot all hold, so any claim would follow from them"),
+        "UNKNOWN": ("UNVERIFIABLE", "Z3 did not decide whether the claim follows"),
+    }
 
-            return EngineResult(
-                engine_name="Z3", method="constraint_solving",
-                result=result.developer_fields.get("deterministic_verdict", result.status.value),
-                confidence=0.995 if is_sat else 0.0,
-                latency_ms=(time.time() - start) * 1000, success=is_sat,
-                status="VERIFIED" if is_sat else "UNVERIFIABLE",
+    def _verify_with_logic(self, query: str, translations: Optional[List[Translation]] = None) -> EngineResult:
+        """Prove the claim of the model's logic translation from its
+        constraints (#659), as /verify/logic does: the DSL bridge translates,
+        and ``prove_from_dsl`` decides on the one z3 thread.
+
+        VERIFIED only when the claim follows. A counterexample, constraints
+        that cannot all hold, an undecided proof, or a translation that
+        states no claim (constraints that can hold prove nothing, #631) is
+        UNVERIFIABLE. A translation the bridge refuses, or a proof it cannot
+        run, is BLOCKED. A z3 thread that does not answer in time raises
+        TimeoutError, which the caller records as the engine failing.
+        """
+        start_ns = time.monotonic_ns()
+        translations = [] if translations is None else translations
+        # The bridge hands over the translation as soon as the model has
+        # answered, before the DSL step, so an engine out of time while that
+        # step runs keeps it and names no cause (#519).
+        dsl_code, variables, _provider, refused, claim_dsl, _model, _translation = (
+            self.logic_verifier.translate_to_dsl(
+                query, on_translation=lambda found: translations.append(found.for_engine("Z3"))
             )
-        except Exception as e:
-            return EngineResult(
-                engine_name="Z3", method="constraint_solving",
-                result=None, confidence=0.0,
-                latency_ms=(time.time() - start) * 1000, success=False,
-                error=str(e), status="BLOCKED",
+        )
+        if refused is not None:
+            # The bridge names the cause it stopped for, where it is one (#519).
+            cause = refused.constraint_id if refused.constraint_id in CAUSES else None
+            return self._z3_result(
+                "BLOCKED", None, refused.error, translations, start_ns,
+                cause=cause, cause_message=refused.error if cause else None,
             )
+        if claim_dsl is None:
+            return self._z3_result(
+                "UNVERIFIABLE", None,
+                "The translation states no claim to prove, and constraints that can hold prove nothing",
+                translations, start_ns,
+            )
+        proof = run_z3_call_blocking(self.logic_verifier.prove_from_dsl, dsl_code, claim_dsl, variables)
+        status, reason = self._PROOF_VERDICTS.get(
+            proof.status, ("BLOCKED", proof.error or "Z3 could not run the proof")
+        )
+        return self._z3_result(status, proof.status, reason, translations, start_ns)
+
+    @staticmethod
+    def _z3_result(
+        status: str, verdict: Optional[str], reason: Optional[str],
+        translations: List[Translation], start_ns: int,
+        cause: str | None = None, cause_message: str | None = None,
+    ) -> EngineResult:
+        """The Z3 engine's result: ``verdict`` is prove_from_dsl's, or None
+        where no proof ran. ``start_ns`` is a ``time.monotonic_ns()``
+        reading, so a wall-clock change cannot skew the latency."""
+        return EngineResult(
+            engine_name="Z3", method="claim_proof",
+            translation=_first(translations),
+            result=verdict,
+            confidence=0.995 if status == "VERIFIED" else 0.0,
+            latency_ms=(time.monotonic_ns() - start_ns) / 1_000_000,
+            success=status == "VERIFIED",
+            error=reason,
+            status=status,
+            cause=cause,
+            cause_message=cause_message,
+        )
     
     def _verify_with_stats(self, query: str) -> EngineResult:
         """Verify using Stats engine."""
@@ -950,9 +1302,12 @@ class ConsensusVerifier:
         - All BLOCKED → consensus BLOCKED
         - Any BLOCKED → maximum outcome is UNVERIFIABLE (fail-closed)
         - All UNVERIFIABLE → consensus UNVERIFIABLE
-        - No BLOCKED, unanimous, and verified by two engines or more → VERIFIED
         - Verified by one engine alone, whatever the others did → BLOCKED:
           one engine is not a consensus (#320)
+        - Otherwise UNVERIFIABLE, unanimous or not: consensus is advisory,
+          never VERIFIED (#633)
+        - A claim engine (CLAIM_ENGINES) counts as an engine that verified,
+          but does not vote on the answer (#659)
         """
         if not results:
             return {"answer": None, "confidence": 0.0, "status": "no_results", "diagnostic_status": DiagnosticStatus.UNVERIFIABLE}
@@ -965,12 +1320,26 @@ class ConsensusVerifier:
 
         if not active:
             blocked_errors = [r.error for r in blocked if r.error]
+            cause, cause_message = self._shared_cause(blocked)
+            if cause in TRANSLATION_CAUSES:
+                # Nothing was translated, so nothing was decided (#519).
+                return {
+                    "answer": None,
+                    "confidence": 0.0,
+                    "status": NOT_TRANSLATED,
+                    "diagnostic_status": DiagnosticStatus.UNVERIFIABLE,
+                    "errors": blocked_errors,
+                    "cause": cause,
+                    "cause_message": cause_message,
+                }
             return {
                 "answer": None,
                 "confidence": 0.0,
                 "status": "blocked",
                 "diagnostic_status": DiagnosticStatus.BLOCKED,
                 "errors": blocked_errors,
+                "cause": cause,
+                "cause_message": cause_message,
             }
 
         successful = [r for r in active if r.success]
@@ -980,24 +1349,28 @@ class ConsensusVerifier:
 
         # One engine is not a consensus (#320). An answer one engine verified
         # has not been verified by any other, whether the others were advisory
-        # (Python in high mode), blocked (Z3 in maximum mode) or absent. In
-        # single mode the one engine, SymPy, compares the expression the model
-        # translated with the answer the same model gave, so the agreement is
-        # the model's with itself. Without a second engine that verified the
-        # answer, the result is BLOCKED, never VERIFIED.
+        # (Python in high mode), blocked or absent. In single mode the one
+        # engine, SymPy, compares the expression the model translated with the
+        # answer the same model gave, so the agreement is the model's with
+        # itself. Without a second engine that verified, the result is BLOCKED.
         verified = self._verified_results(successful)
         if len({r.engine_name for r in verified}) == 1:
             return {
-                "answer": verified[0].result,
+                "answer": next((r.result for r in verified if r.engine_name not in self.CLAIM_ENGINES), None),
                 "confidence": 0.0,
                 "status": NO_INDEPENDENT_VERIFICATION,
                 "diagnostic_status": DiagnosticStatus.BLOCKED,
             }
 
+        # A claim engine's verdict (VALID) is not an answer to agree on (#659).
+        voters = [r for r in successful if r.engine_name not in self.CLAIM_ENGINES]
+        if not voters:
+            return {"answer": None, "confidence": 0.0, "status": "no_answer", "diagnostic_status": DiagnosticStatus.UNVERIFIABLE}
+
         # Weight answers by engine reliability
         weighted_answers: Dict[str, float] = {}
         answer_values: Dict[str, Any] = {}
-        for r in successful:
+        for r in voters:
             answer_key = self._consensus_answer_key(r.result)
             weight = self.ENGINE_WEIGHTS.get(r.engine_name, 0.5) * r.confidence
             weighted_answers[answer_key] = weighted_answers.get(answer_key, 0) + weight
@@ -1007,69 +1380,53 @@ class ConsensusVerifier:
         total_weight = sum(weighted_answers.values())
         best_weight = weighted_answers[best_answer]
 
-        if len({self._consensus_answer_key(r.result) for r in successful}) == 1:
+        if len(weighted_answers) == 1:
             status = "unanimous"
-            confidence = min(0.999, best_weight / len(successful))
+            confidence = min(0.999, best_weight / len(voters))
+        elif total_weight <= 0:
+            # Engines that disagree, with no weight between them (each gave
+            # its answer confidence 0): a split, not a division by zero.
+            status = "split"
+            confidence = 0.0
         elif best_weight > total_weight / 2:
             status = "majority"
             confidence = min(0.95, best_weight / total_weight)
         else:
             status = "split"
             confidence = min(0.7, best_weight / total_weight)
-        
-        # Fail closed: a BLOCKED engine means verification did not fully complete,
-        # so the outcome can never be VERIFIED even if survivors agree.
-        # Additionally, every successful result must have status="VERIFIED" —
-        # advisory-only results (e.g. Stats computation) cannot contribute
-        # to a VERIFIED consensus (#270).
-        all_verified = all(r.status == "VERIFIED" for r in successful)
-        diagnostic_status = DiagnosticStatus.VERIFIED if (status == "unanimous" and not blocked and all_verified) else DiagnosticStatus.UNVERIFIABLE
 
-        # Bind proof_ref to the VERIFIED consensus: evidence includes the
-        # engine chain details so the attestation can be audited downstream.
-        proof_ref = None
-        evidence = None
-        if diagnostic_status is DiagnosticStatus.VERIFIED:
-            evidence = {
-                "agreement_status": status,
-                "confidence": confidence,
-                "contributing_engines": len(successful),
-                # None stays as JSON null; repr carries type info for non-None (#266).
-                "answer": None if answer_values[best_answer] is None else repr(answer_values[best_answer]),
-                "chain": [
-                    {"engine": r.engine_name, "method": r.method, "confidence": r.confidence}
-                    for r in successful
-                ],
-            }
-            proof_ref = DiagnosticResult.verified(
-                "Consensus verification: unanimous",
-                developer_fields={"agreement_status": status, "confidence": confidence},
-                evidence=evidence,
-            ).proof_ref
-
+        # Advisory only (#633): every engine decided a model's translation of
+        # the question, so engines that agree, however many, have not
+        # verified a claim. The result is UNVERIFIABLE, never VERIFIED.
         return {
             "answer": answer_values[best_answer],
             "confidence": confidence,
             "status": status,
-            "diagnostic_status": diagnostic_status,
-            "proof_ref": proof_ref,
-            "verified_evidence": evidence if diagnostic_status is DiagnosticStatus.VERIFIED else None,
+            "diagnostic_status": DiagnosticStatus.UNVERIFIABLE,
         }
+
+    @staticmethod
+    def _shared_cause(blocked: list[EngineResult]) -> tuple[str | None, str | None]:
+        """The named cause every blocked engine stopped for, with its
+        message (#519). Engines that each stopped for a translation cause
+        translated nothing between them: the cause is no provider where one
+        of them had none (the setting to fix), else a failed translation.
+        Otherwise the engines must share one cause; if they do not, it is
+        ``(None, None)``, and the consensus is BLOCKED with no cause, as
+        before."""
+        causes = {r.cause for r in blocked}
+        if causes and causes <= TRANSLATION_CAUSES:
+            cause = NO_PROVIDER if NO_PROVIDER in causes else TRANSLATION_FAILED
+        elif len(causes) == 1 and None not in causes:
+            (cause,) = causes
+        else:
+            return None, None
+        return cause, next((r.cause_message for r in blocked if r.cause == cause and r.cause_message), None)
 
     @staticmethod
     def _verified_results(results: List[EngineResult]) -> List[EngineResult]:
         """The results whose engine verified its answer."""
         return [r for r in results if r.status == "VERIFIED"]
-
-    @staticmethod
-    def _bound_to_query(consensus: Dict[str, Any], query: str) -> Dict[str, Any]:
-        """*consensus* with its VERIFIED evidence, and so its proof_ref, bound to
-        the query (#320), so the proof names the statement it is about."""
-        evidence = consensus.get("verified_evidence")
-        if evidence is None:
-            return consensus
-        evidence = {**evidence, "query": query}
-        return {**consensus, "verified_evidence": evidence, "proof_ref": compute_proof_ref(evidence)}
 
     @staticmethod
     def _consensus_answer_key(result: Any) -> str:
@@ -1082,37 +1439,45 @@ class ConsensusVerifier:
     # Helper Methods
     # =========================================================================
     
-    def _parse_math_query(self, query: str) -> Tuple[str, Decimal]:
+    def _parse_math_query(
+        self, query: str, translations: Optional[List[Translation]] = None
+    ) -> Tuple[str, Decimal]:
         """Parse query into expression and expected value.
         
         Raises ValueError on translation failure — no fabricated fallback.
         claimed_answer is guaranteed non-null by the Pydantic schema.
+        The translation is added to ``translations``, where given (#578).
         """
         try:
             from qwed_new.core.translator import TranslationLayer
             translator = TranslationLayer()
             task = translator.translate(query)
         except Exception as exc:
+            _keep_refused(exc, translations, "SymPy")
             raise ValueError(f"Query translation failed: {exc}") from exc
 
+        if translations is not None:
+            translations.append(translation_of(translator, "math", task, engine="SymPy"))
         return task.expression, Decimal(str(task.claimed_answer))
     
-    def _generate_verification_code(self, query: str) -> str:
-        """Generate Python code for verification."""
+    def _generate_verification_code(
+        self, query: str, translations: Optional[List[Translation]] = None
+    ) -> str:
+        """Generate Python code for verification. The translation is added
+        to ``translations``, where given (#578)."""
         try:
-            task = self.translator.translate(query)
+            # One read: a first use on two threads at once can build two
+            # instances, and the model is named from the one that translated.
+            # Inside the try, so a translator that cannot load still fails
+            # as a code generation failure.
+            translator = self.translator
+            task = translator.translate(query)
+            if translations is not None:
+                translations.append(translation_of(translator, "math", task, engine="Python"))
             return f"result = {task.expression}"
         except Exception as e:
+            _keep_refused(e, translations, "Python")
             raise ValueError(f"Verification code generation failed: {e}") from e
-    
-    def _model_as_logic(self, query: str) -> Tuple[Dict, List]:
-        """Model query as logic constraints."""
-        try:
-            from qwed_new.core.translator import TranslationLayer
-            translator = TranslationLayer()
-            return translator.translate_logic(query)
-        except Exception as e:
-            raise ValueError(f"Logic translation failed: {e}") from e
     
     # =========================================================================
     # Health Monitoring

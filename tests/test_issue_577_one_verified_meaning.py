@@ -49,8 +49,10 @@ def _audit_rows(monkeypatch):
 
 
 def _png(width, height):
-    size = width.to_bytes(4, "big") + height.to_bytes(4, "big")
-    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + size + b"A" * 16
+    # A whole image: the size is read only from one that parses (GHSA-vch3).
+    from tests.image_fixtures import png
+
+    return png(width, height, text=b"A" * 16)
 
 
 @pytest.mark.parametrize("status, is_valid, verified", [
@@ -195,9 +197,12 @@ def test_a_verified_consensus_is_not_verified_anywhere(client, monkeypatch):  # 
     with patch.object(api_main.consensus_verifier, "verify_async", verify_async):
         body = client.post("/verify/consensus", json={"query": "What is 2 + 2?"}).json()
 
-    assert body["status"] == "VERIFIED"
+    # Consensus is advisory: not even its status says VERIFIED (#633).
+    assert body["status"] == "UNVERIFIABLE"
+    assert body["advisory_only"] is True
     assert body["meets_requirement"] is False
-    assert _signed_verified(body["attestation"]) is False
+    # Not VERIFIED, so nothing is signed.
+    assert body.get("attestation") is None
     assert [row.is_verified for row in rows] == [False]
 
 

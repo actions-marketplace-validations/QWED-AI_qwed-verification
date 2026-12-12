@@ -110,8 +110,36 @@ def _document(diagnostic=None, attestation_token=None):
     return create_verification_context_from_diagnostic(payload, tenant=TENANT, session=None)
 
 
+SAFE_CODE = "x = 1" + chr(10)
+
+
+def _real_document(admission=None):
+    """A document for a real verdict of the code engine. Since #733 a VERIFIED
+    diagnostic stands only if the engine reproduces it, so a token made by
+    hand for an engine that cannot be run again gives a BLOCKED document.
+    ``admission``: what the verdict's token signs."""
+    from qwed_new.core.code_verifier import CodeVerifier
+
+    verdict = CodeVerifier().verify_code(SAFE_CODE, language="python")
+    issued = create_verification_attestation(
+        status="VERIFIED", verified=True, engine="code", query=SAFE_CODE, proof_hash=verdict.proof_ref, admission=admission,
+        proof_encoding=verdict.proof_encoding,
+    )
+    assert issued.is_issued, issued.error
+    payload = DiagnosticVerificationContextRequest(
+        query=SAFE_CODE,
+        verifier="TestVerifier",
+        diagnostic={"status": "VERIFIED", "agent_message": "m", "proof_ref": verdict.proof_ref},
+        attestation_token=issued.token,
+    )
+    document = create_verification_context_from_diagnostic(payload, tenant=TENANT, session=None)
+    assert document["verdict"] == "VERIFIED"
+    assert document["context"]["decision"]["admission"] == ("ADMIT" if admission == "ADMIT" else "DENY")
+    return document
+
+
 def _admitted():
-    return _document({"status": "VERIFIED", "agent_message": "m", "proof_ref": PROOF}, _verdict_token("ADMIT"))
+    return _real_document("ADMIT")
 
 
 def _unsigned(document):
@@ -494,7 +522,7 @@ def test_the_sdk_refuses_another_documents_attestation(jwks):
 def test_the_sdk_refuses_a_forged_admit_with_a_resolving_proof_ref(jwks):
     # The forgery #319 is about: take a signed DENY document, make it ADMIT,
     # and recompute its proof_ref, which anyone can. It still resolves.
-    document = _document({"status": "VERIFIED", "agent_message": "m", "proof_ref": PROOF}, _verdict_token())
+    document = _real_document()
     assert document["context"]["decision"]["admission"] == "DENY"
 
     document["context"]["decision"]["admission"] = "ADMIT"
@@ -556,7 +584,7 @@ def _client(jwks, endpoint_calls):
         endpoint_calls.append((request.url.path, json.loads(request.content)))
         return httpx.Response(200, json={"valid": True, "resolved": True})
 
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     return client
 
@@ -625,7 +653,7 @@ def test_the_client_fetches_the_keys_again_after_a_rotation(jwks):
         fetched.append(request.url.path)
         return httpx.Response(200, json=jwks)
 
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     client._jwks = stale
     client._jwks_fetched_at = client._jwks_attempted_at = time.monotonic() - 60
@@ -651,7 +679,7 @@ def test_the_async_client_requires_an_attestation_too(jwks):
         return httpx.Response(200, json={"valid": True, "resolved": True})
 
     async def run():
-        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+        client = QWEDAsyncClient(api_key="k", base_url="https://qwed.test")
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         try:
             return (
@@ -677,7 +705,7 @@ def test_the_async_client_refetches_after_a_rotation(jwks):
     stale = {"keys": [{**jwks["keys"][0], **_other_coordinates()}]}
 
     async def run():
-        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+        client = QWEDAsyncClient(api_key="k", base_url="https://qwed.test")
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=jwks)))
         client._jwks = stale
         client._jwks_fetched_at = client._jwks_attempted_at = time.monotonic() - 60
@@ -691,7 +719,7 @@ def test_the_async_client_refetches_after_a_rotation(jwks):
 
 def test_the_async_client_reports_keys_it_cannot_fetch(fresh_service):
     async def run():
-        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+        client = QWEDAsyncClient(api_key="k", base_url="https://qwed.test")
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
         try:
             return await client.resolve_verification_context(document)
@@ -716,7 +744,7 @@ def test_a_key_mismatch_within_30_seconds_is_invalid_without_a_fetch(jwks):
         fetched.append(request.url.path)
         return httpx.Response(200, json=jwks)
 
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="https://qwed.test")
     client._client = httpx.Client(transport=httpx.MockTransport(handler))
     client._jwks = stale
     client._jwks_fetched_at = client._jwks_attempted_at = time.monotonic() - 10
@@ -734,7 +762,7 @@ def test_the_async_client_does_not_refetch_within_30_seconds(jwks):
         return httpx.Response(200, json=jwks)
 
     async def run():
-        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+        client = QWEDAsyncClient(api_key="k", base_url="https://qwed.test")
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         client._jwks = stale
         client._jwks_fetched_at = client._jwks_attempted_at = time.monotonic() - 10

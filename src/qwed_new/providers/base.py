@@ -23,6 +23,13 @@ class ProviderConfigError(ValueError):
     """
 
 
+class TranslationRefused(ValueError):
+    """The caller's text was refused before any model saw it (#632).
+
+    It is a ValueError, which the consensus engines and the logic bridge
+    already treat as a failed translation (BLOCKED)."""
+
+
 # Providers QWED no longer has (#617): each name, with the provider to use
 # instead and the settings that replace its own. A retired name is refused, as
 # a name QWED does not know is, but the message says what to set.
@@ -164,6 +171,14 @@ class LLMProvider(ABC):
     Abstract base class for all LLM providers.
     """
     
+    @property
+    def model_id(self) -> Optional[str]:
+        """The model this provider runs, as its user configured it,
+        unchanged. Results record it beside the provider (#585). It comes
+        from the configuration, never from a model's own answer, and it
+        admits nothing."""
+        return None
+
     @abstractmethod
     def translate(self, user_query: str) -> MathVerificationTask:
         """Translate natural language to MathVerificationTask."""

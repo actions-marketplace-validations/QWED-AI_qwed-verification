@@ -39,9 +39,23 @@ export {
     UnknownKeyError,
     verifyAttestation,
     checkAdmission,
+    keyFetchRefusal,
+    checkAudience,
+    checkVerifierVersion,
     statementHash,
     DEFAULT_ISSUER,
     JWKS_PATH,
 } from './attestation';
 export type { Jwk, Jwks, VerifyAttestationOptions } from './attestation';
+
+// Rebuild a proof_ref: the canonical JSON encoding (#773)
+export {
+    canonicalJson,
+    canonicalJsonOfText,
+    computeProofRef,
+    proofRefOfJsonText,
+    CanonicalJsonError,
+    PROOF_ENCODING,
+} from './canonical';
+export type { CanonicalJsonRefusal } from './canonical';
 

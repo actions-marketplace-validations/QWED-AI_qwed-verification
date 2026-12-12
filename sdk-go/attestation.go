@@ -40,7 +40,9 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -51,6 +53,12 @@ const (
 	// JWKSPath is where a QWED server publishes its attestation keys.
 	JWKSPath  = "/.well-known/jwks.json"
 	tokenType = "qwed-attestation+jwt"
+	// A token's format is named by its typ and its qwed.version, and names
+	// its one algorithm, ES256, which is checked before any key is used (#736).
+	// A 1.1 token also signs the QWED version that decided the result (#734);
+	// servers before that issue 1.0.
+	tokenVersion10 = "1.0"
+	tokenVersion11 = "1.1"
 
 	// How long a fetched JWKS is reused, as the server's Cache-Control says.
 	jwksMaxAge = 5 * time.Minute
@@ -76,7 +84,78 @@ var (
 	// can be verified. The client asks again at most once every 30 seconds.
 	// It wraps ErrAttestation.
 	ErrKeysUnavailable = fmt.Errorf("%w: attestation keys unavailable", ErrAttestation)
+	// ErrInsecureKeyFetch: the keys would be fetched over plain http from
+	// another machine, where whoever controls the connection can serve their
+	// own (#735). No request is made, and no option turns this off: pin the
+	// keys (WithJWKS), or use https. It wraps ErrKeysUnavailable.
+	ErrInsecureKeyFetch = fmt.Errorf("%w: not fetched over plain http from a host that is not this machine", ErrKeysUnavailable)
 )
+
+// KeyFetchRefusal returns ErrInsecureKeyFetch unless attestation keys may be
+// fetched from baseURL (#735). Keys fetched from a server are as good as the
+// connection to it: over https that is the server's certificate; over plain
+// http it is nothing, unless the server is this machine ("localhost" or a
+// loopback address). The URL is read as net/http reads it, so the host
+// checked is the host asked. A URL that cannot be read, or of another scheme,
+// is refused.
+func KeyFetchRefusal(baseURL string) error {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return ErrInsecureKeyFetch
+	}
+	host := parsed.Hostname()
+	switch parsed.Scheme {
+	case "https":
+		if host != "" {
+			return nil
+		}
+	case "http":
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return ErrInsecureKeyFetch
+}
+
+// checkTimes checks expiry and nbf at the current time, or, with opts.At,
+// the token as it stood then (#578). As RFC 7519, PyJWT and the TypeScript
+// SDK: expired once the time reaches exp, and not valid while it is before
+// an nbf the token carries. The leeway counts in full, a fraction of a
+// second included.
+func checkTimes(claims *AttestationClaims, current time.Time, opts AttestationOptions) error {
+	// A negative leeway would narrow the bounds it is documented to widen
+	// (CodeAnt); the other SDKs refuse one too.
+	if opts.Leeway < 0 {
+		return rejected("leeway must not be negative")
+	}
+	if opts.At.IsZero() {
+		if !current.Before(time.Unix(claims.Expiry, 0).Add(opts.Leeway)) {
+			return rejected("attestation has expired")
+		}
+		if claims.NotBefore != nil && current.Add(opts.Leeway).Before(time.Unix(*claims.NotBefore, 0)) {
+			return rejected("attestation is not yet valid (nbf)")
+		}
+		return nil
+	}
+	at := opts.At
+	// The leeway widens the token's bounds, not this one.
+	if at.After(current) {
+		return rejected("the time to verify at is in the future")
+	}
+	if time.Unix(claims.IssuedAt, 0).After(at.Add(opts.Leeway)) {
+		return rejected("attestation was issued after that time")
+	}
+	if claims.NotBefore != nil && time.Unix(*claims.NotBefore, 0).After(at.Add(opts.Leeway)) {
+		return rejected("attestation was not yet valid at that time (nbf)")
+	}
+	if !at.Before(time.Unix(claims.Expiry, 0).Add(opts.Leeway)) {
+		return rejected("attestation had expired at that time")
+	}
+	return nil
+}
 
 func rejected(reason string) error {
 	return fmt.Errorf("%w: %s", ErrAttestation, reason)
@@ -112,10 +191,21 @@ type AttestedResult struct {
 
 // QWEDClaims are the token's qwed claims.
 type QWEDClaims struct {
-	Version   string         `json:"version,omitempty"`
+	Version string `json:"version,omitempty"`
+	// VerifierVersion is the QWED version that decided the result, "X.Y.Z"
+	// (#734); empty in a 1.0 token, which signs none.
+	VerifierVersion string `json:"verifier_version,omitempty"`
+	// Audience is who the token was issued for, "org:" and the
+	// organisation's number (#734); empty where the token names none.
+	Audience string `json:"audience,omitempty"`
 	Result    AttestedResult `json:"result"`
 	QueryHash string         `json:"query_hash,omitempty"`
 	ProofHash string         `json:"proof_hash"`
+	// ProofEncoding is how ProofHash was computed (#578):
+	// "canonical-json-1", SHA-256 of the evidence in the Verification
+	// Context spec's canonical encoding; empty for the earlier,
+	// Python-specific encoding.
+	ProofEncoding string `json:"proof_encoding,omitempty"`
 	// Admission is the server's admission, ADMIT or BLOCKED, on a route that
 	// decides one (#321); empty otherwise.
 	Admission string `json:"admission,omitempty"`
@@ -149,8 +239,21 @@ type AttestationOptions struct {
 	// which requires that the token signs none. Client.VerifyAttestation
 	// does this check for you.
 	Admission string
+	// MinVerifierVersion, when not empty ("X.Y.Z"), is the oldest QWED
+	// version whose verdict is accepted (#734): the token must sign that
+	// version or a later one. A token that signs no version is refused.
+	MinVerifierVersion string
+	// Audience, when not empty ("org:" and the organisation's number), is
+	// who the token must have been issued for (#734). A token that names no
+	// audience is refused.
+	Audience string
 	// Now is the current time (tests); time.Now when nil.
 	Now func() time.Time
+	// At, when not zero and not after now, checks the token as it stood
+	// then instead of now: issued by then and not yet expired then (#578).
+	// For a token kept with a record, at the record's time, once it has
+	// expired; the key that signed it must still be in the JWKS given.
+	At time.Time
 }
 
 // StatementHash is the query_hash a token carries for statement.
@@ -165,6 +268,68 @@ func StatementHash(statement string) string {
 func CheckAdmission(claims *AttestationClaims, admission string) error {
 	if claims == nil || claims.QWED.Admission != admission {
 		return rejected("attestation is for another admission (admission differs)")
+	}
+	return nil
+}
+
+// verifierVersionParts reads a QWED version written exactly as X.Y.Z: three
+// numbers in ASCII digits, none with a leading zero or more than six digits,
+// and nothing before, between or after them.
+func verifierVersionParts(version string) ([3]int, bool) {
+	var parts [3]int
+	fields := strings.Split(version, ".")
+	if len(fields) != 3 {
+		return parts, false
+	}
+	for i, field := range fields {
+		if len(field) == 0 || len(field) > 6 || (len(field) > 1 && field[0] == '0') {
+			return parts, false
+		}
+		number := 0
+		for _, digit := range []byte(field) {
+			if digit < '0' || digit > '9' {
+				return parts, false
+			}
+			number = number*10 + int(digit-'0')
+		}
+		parts[i] = number
+	}
+	return parts, true
+}
+
+// CheckAudience returns an error unless the verified claims name audience
+// as who the token was issued for (#734). The two are compared as written.
+// A token that names no audience is refused, and so is an empty audience.
+func CheckAudience(claims *AttestationClaims, audience string) error {
+	if claims == nil || audience == "" || claims.QWED.Audience != audience {
+		return rejected("attestation was issued for another audience (audience differs)")
+	}
+	return nil
+}
+
+// CheckVerifierVersion returns an error unless the verified claims sign a
+// QWED version of at least minimum ("X.Y.Z", #734). A token that signs no
+// version is refused, and so is a minimum that is not a version, so that a
+// mistyped one refuses every token.
+func CheckVerifierVersion(claims *AttestationClaims, minimum string) error {
+	least, ok := verifierVersionParts(minimum)
+	if !ok {
+		return rejected("the minimum verifier version is not of the form X.Y.Z")
+	}
+	if claims == nil {
+		return rejected("attestation does not say which QWED version decided it")
+	}
+	signed, ok := verifierVersionParts(claims.QWED.VerifierVersion)
+	if !ok {
+		return rejected("attestation does not say which QWED version decided it")
+	}
+	for i := range signed {
+		if signed[i] != least[i] {
+			if signed[i] < least[i] {
+				return rejected("attestation was decided by a QWED version below the minimum")
+			}
+			return nil
+		}
 	}
 	return nil
 }
@@ -301,15 +466,29 @@ func VerifyAttestation(token string, jwks *JWKS, proofRef string, opts Attestati
 	if opts.Now != nil {
 		now = opts.Now
 	}
-	// As RFC 7519, PyJWT and the TypeScript SDK: expired once now reaches
-	// exp, and not valid while now is before an nbf the token carries. The
-	// leeway counts in full, a fraction of a second included.
-	current := now()
-	if !current.Before(time.Unix(claims.Expiry, 0).Add(opts.Leeway)) {
-		return nil, rejected("attestation has expired")
+	if err := checkTimes(&claims, now(), opts); err != nil {
+		return nil, err
 	}
-	if claims.NotBefore != nil && current.Add(opts.Leeway).Before(time.Unix(*claims.NotBefore, 0)) {
-		return nil, rejected("attestation is not yet valid (nbf)")
+	// A format this client does not know is refused (#736), and a 1.1 token
+	// says which QWED version decided it (#734).
+	switch claims.QWED.Version {
+	case tokenVersion10:
+	case tokenVersion11:
+		if _, ok := verifierVersionParts(claims.QWED.VerifierVersion); !ok {
+			return nil, rejected("attestation does not say which QWED version decided it")
+		}
+	default:
+		return nil, rejected("attestation is of a format this client does not know")
+	}
+	if opts.MinVerifierVersion != "" {
+		if err := CheckVerifierVersion(&claims, opts.MinVerifierVersion); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Audience != "" {
+		if err := CheckAudience(&claims, opts.Audience); err != nil {
+			return nil, err
+		}
 	}
 	if claims.QWED.Result.Status != string(StatusVerified) {
 		return nil, rejected("attestation does not attest a VERIFIED result")
@@ -391,11 +570,19 @@ func (c *Client) fetchJWKS(ctx context.Context) (*JWKS, error) {
 }
 
 func (c *Client) requestJWKS(ctx context.Context) (*JWKS, error) {
+	// Not over plain http from another machine (#735): no request is made.
+	if err := KeyFetchRefusal(c.baseURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+JWKSPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, err)
 	}
-	resp, err := c.httpClient.Do(req)
+	// No redirects: one from an allowed server could lead to plain http on
+	// another machine. The redirect itself is the answer, and it is refused.
+	noRedirects := *c.httpClient
+	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirects.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, err)
 	}
@@ -404,7 +591,7 @@ func (c *Client) requestJWKS(ctx context.Context) (*JWKS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, err)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: HTTP %d", ErrKeysUnavailable, resp.StatusCode)
 	}
 	var jwks JWKS
@@ -418,6 +605,10 @@ func (c *Client) requestJWKS(ctx context.Context) (*JWKS, error) {
 // missing or past their age (or when refresh). Fresh keys are returned
 // without waiting for a fetch in flight.
 func (c *Client) cachedJWKS(ctx context.Context, refresh bool) (*JWKS, error) {
+	// Pinned keys are the keys: never fetched, refresh or not (#735).
+	if c.pinnedJWKS != nil {
+		return c.pinnedJWKS, nil
+	}
 	if !refresh {
 		if fresh, _ := c.cached(); fresh != nil {
 			return fresh, nil
@@ -461,6 +652,10 @@ func (c *Client) GetJWKS(ctx context.Context, refresh bool) (*JWKS, error) {
 // fetch if the last one ended at least 30 seconds ago. Within those 30
 // seconds it returns the last fetch's failure if it failed, else nil.
 func (c *Client) jwksAfterMismatch(ctx context.Context, used *JWKS) (*JWKS, error) {
+	// With pinned keys there are no others to try.
+	if c.pinnedJWKS != nil {
+		return nil, nil
+	}
 	if err := c.acquireFetch(ctx); err != nil {
 		return nil, err
 	}

@@ -25,8 +25,8 @@ Example:
     )
     
     result = client.verify("What is 2+2?")
-    print(result.verified)  # True
-    print(result.value)  # 4
+    print(result.verified)  # False: the model's answer is not checked
+    print(result.value)  # 4, from the model's own expression
 """
 
 from typing import Optional, Dict, Any, List
@@ -549,7 +549,13 @@ def _safe_eval_z3_expr(expr_str: str, z3_namespace: dict):
 # served: the old AST check's "v1" (GHSA-v8qq-v427-qrqc), and "v2", before
 # CodeVerifier admitted only listed modules, builtins and attributes
 # (GHSA-9r7q-mx75-hcj7). Bump it whenever CodeVerifier admits less.
-CODE_CACHE_POLICY_VERSION = "code_verifier-v3"
+CODE_CACHE_POLICY_VERSION = "code_verifier-v4"
+# verify_logic no longer reports verified (GHSA-8fwp); results cached under
+# the old policy said it did, so they are not read again.
+LOGIC_CACHE_POLICY_VERSION = "logic-v2"
+# verify_math no longer reports verified (GHSA-r9hc); results cached under
+# the old policy said it did, so they are not read again.
+MATH_CACHE_POLICY_VERSION = "math-v2"
 
 
 @dataclass
@@ -824,12 +830,12 @@ class QWEDLocal:
             query: Natural language query
         
         Returns:
-            VerificationResult with verified status
+            VerificationResult. It is never verified: see verify_math.
         
         Example:
             result = client.verify("What is 2+2?")
-            print(result.verified)  # True
-            print(result.value)  # 4
+            print(result.verified)  # False: the model's reading is unchecked
+            print(result.value)  # 4, what SymPy computed from it
         """
         # TODO: Auto-detect query type (math, logic, code, etc.)
         # For now, try math verification
@@ -837,10 +843,16 @@ class QWEDLocal:
     
     def verify_math(self, query: str) -> VerificationResult:
         """
-        Verify mathematical query.
-        
-        Uses SymPy for symbolic verification.
-        Checks cache first to save API costs!
+        Check a model's answer to a maths question against its own expression.
+
+        The model answers and writes the question as a SymPy expression,
+        and SymPy computes that expression. Both come from the model, so
+        their agreement shows only that the model is consistent with
+        itself, not that either means the question: the result is never
+        ``verified`` (GHSA-r9hc). When they disagree, the model contradicted
+        its own expression (``evidence["consistent"]`` is False). To verify
+        an equation you wrote yourself, send it to /verify/math.
+        Checks cache first to save API costs.
         """
         if not self.has_sympy:
             return VerificationResult(
@@ -853,7 +865,7 @@ class QWEDLocal:
             _math_ctx = self._cache_context_class(
                 provider=self.provider or "local",
                 model=self.model,
-                policy_version="v1",
+                policy_version=MATH_CACHE_POLICY_VERSION,
             )
             cached_result = self._cache.get(query, _math_ctx)
             if cached_result:
@@ -904,18 +916,27 @@ SymPy code:"""
                 
                 verified_value = _format_sympy_result(verified_result)
                 
-                # Compare LLM answer with verified result
+                # Compare LLM answer with the computed result. Agreement is
+                # not verification: the expression is the model's own
+                # reading of the query.
                 is_correct = _math_answers_match(llm_answer, verified_result)
                 
                 result = VerificationResult(
-                    verified=is_correct,
+                    verified=False,
                     value=verified_value,
-                    confidence=1.0 if is_correct else 0.0,
+                    confidence=0.0,
+                    error=(
+                        "Not verified: SymPy agrees with the model's answer on the model's own "
+                        "expression, and whether that expression means the question was not checked."
+                        if is_correct else "The model's answer does not match its own expression."
+                    ),
                     evidence={
                         "llm_answer": llm_answer,
                         "verified_value": verified_value,
                         "sympy_expr": llm_expr.strip(),
-                        "method": "sympy_eval_safe"
+                        "method": "sympy_eval_safe",
+                        "consistent": is_correct,
+                        "translation_verified": False,
                     }
                 )
                 
@@ -925,16 +946,19 @@ SymPy code:"""
                         "verified": result.verified,
                         "value": result.value,
                         "confidence": result.confidence,
-                        "evidence": result.evidence
+                        "evidence": result.evidence,
+                        "error": result.error,
                     }
                     self._cache.set(query, cache_data, _math_ctx)
                 
                 # Show result with branding
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
                     if is_correct:
-                        print(f"{QWED.SUCCESS}✅ VERIFIED{QWED.RESET} {QWED.VALUE}→ {verified_value}{QWED.RESET}")
-                        # Show GitHub star nudge on success!
-                        _show_github_nudge()
+                        print(
+                            f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} {QWED.VALUE}→ {verified_value}{QWED.RESET} "
+                            "(the model's answer agrees with its own expression; whether that expression "
+                            "means the question was not checked)"
+                        )
                     else:
                         print(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
                         print(f"  LLM said: {llm_answer}")
@@ -966,10 +990,16 @@ SymPy code:"""
     
     def verify_logic(self, query: str) -> VerificationResult:
         """
-        Verify logical query.
-        
-        Uses Z3 for SAT solving and boolean logic verification.
-        Checks cache first to save API costs!
+        Check a model's answer to a logic question against its own formula.
+
+        The model answers TRUE or FALSE and writes the question as a Z3
+        expression, and Z3 decides that expression. Both come from the
+        model, so their agreement shows only that the model is consistent
+        with itself, not that either means the question: the result is
+        never ``verified`` (GHSA-8fwp). When they disagree, the model
+        contradicted its own formula (``evidence["consistent"]`` is False).
+        To verify a formula you wrote yourself, use ``LogicVerifier``.
+        Checks cache first to save API costs.
         """
         if not self.has_z3:
             return VerificationResult(
@@ -982,7 +1012,7 @@ SymPy code:"""
             _logic_ctx = self._cache_context_class(
                 provider=self.provider or "local",
                 model=self.model,
-                policy_version="v1",
+                policy_version=LOGIC_CACHE_POLICY_VERSION,
             )
             cached_result = self._cache.get(query, _logic_ctx)
             if cached_result:
@@ -1024,6 +1054,7 @@ Z3 code:"""
             # Step 3: Verify with Z3
             try:
                 from z3 import Bool, And, Or, Not, Implies, Solver, sat
+                from z3 import unknown as z3_unknown
                 
                 # Safe eval with Z3 namespace
                 z3_namespace = {
@@ -1047,20 +1078,33 @@ Z3 code:"""
                 # Check satisfiability
                 result = solver.check()
                 is_satisfiable = (result == sat)
+                # Z3 may give up (unknown): then it decided nothing, and the
+                # model's answer neither agrees with it nor contradicts it.
+                undecided = result == z3_unknown
                 
-                # Compare with LLM answer
+                # Compare with LLM answer. Agreement is not verification:
+                # the expression is the model's own reading of the query.
                 llm_says_true = llm_answer == "TRUE"
-                is_correct = is_satisfiable == llm_says_true
+                is_correct = not undecided and is_satisfiable == llm_says_true
                 
                 verification_result = VerificationResult(
-                    verified=is_correct,
-                    value=str(is_satisfiable).upper(),
-                    confidence=1.0 if is_correct else 0.0,
+                    verified=False,
+                    value="UNKNOWN" if undecided else str(is_satisfiable).upper(),
+                    confidence=0.0,
+                    error=(
+                        "Not verified: Z3 could not decide the model's own formula."
+                        if undecided else
+                        "Not verified: Z3 agrees with the model's answer on the model's own "
+                        "formula, and whether that formula means the question was not checked."
+                        if is_correct else "The model's answer contradicts its own formula."
+                    ),
                     evidence={
                         "llm_answer": llm_answer,
-                        "z3_satisfiable": is_satisfiable,
+                        "z3_satisfiable": None if undecided else is_satisfiable,
                         "z3_expr": llm_expr.strip(),
-                        "method": "z3_sat"
+                        "method": "z3_sat",
+                        "consistent": None if undecided else is_correct,
+                        "translation_verified": False,
                     }
                 )
                 
@@ -1070,15 +1114,21 @@ Z3 code:"""
                         "verified": verification_result.verified,
                         "value": verification_result.value,
                         "confidence": verification_result.confidence,
-                        "evidence": verification_result.evidence
+                        "evidence": verification_result.evidence,
+                        "error": verification_result.error,
                     }
                     self._cache.set(query, cache_data, _logic_ctx)
                 
                 # Show result
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    if is_correct:
-                        print(f"{QWED.SUCCESS}✅ VERIFIED{QWED.RESET} {QWED.VALUE}→ {is_satisfiable}{QWED.RESET}")
-                        _show_github_nudge()
+                    if undecided:
+                        print(f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} (Z3 could not decide the model's formula)")
+                    elif is_correct:
+                        print(
+                            f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} {QWED.VALUE}→ {is_satisfiable}{QWED.RESET} "
+                            "(the model's answer agrees with its own formula; whether that formula "
+                            "means the question was not checked)"
+                        )
                     else:
                         print(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
                         print(f"  LLM said: {llm_answer}")
@@ -1264,12 +1314,20 @@ Z3 code:"""
         """
         Verify if a file path is within allowed sandbox directories.
         
-        Uses deterministic path comparison (no LLM).
+        Uses deterministic path comparison (no LLM): links are followed and
+        the resolved path is compared with each allowed directory part by
+        part (see ``SystemGuard.verify_file_access``). When allowed, open
+        ``evidence["resolved_path"]``, not the path as given.
         
         Args:
             filepath: The file path to verify.
             operation: "read" or "write".
-            allowed_paths: Optional list of allowed directories.
+            allowed_paths: Optional list of allowed directories. None uses
+                the defaults, "./workspace" and ".", each only where
+                ``SystemGuard`` can use it: there and readable and, outside
+                Windows, not under a directory every user can write to (see
+                ``SystemGuard.verify_file_access``). An empty list allows no
+                directory.
         
         Returns:
             VerificationResult with verified=True if allowed.
@@ -1339,7 +1397,8 @@ def verify(query: str, **kwargs) -> VerificationResult:
     
     Example:
         result = verify("What is 2+2?", model="llama3")
-        print(result.value)  # 4
+        print(result.verified)  # False: the model's answer is not checked
+        print(result.value)  # 4, from the model's own expression
     """
     model = kwargs.get("model")
     if not model:

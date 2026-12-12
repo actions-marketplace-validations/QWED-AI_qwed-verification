@@ -12,9 +12,26 @@ same way in both places.
 ``/verify/rag`` and ``/verify/process`` build theirs with ``guard_diagnostic``.
 """
 
+import hashlib
 from typing import Any
 
-from qwed_new.core.diagnostics import AdvisoryCheck, DiagnosticResult
+from qwed_new.core.attestation_formats import PROOF_ENCODING
+from qwed_new.core.diagnostics import (
+    PROOF_ENCODING_KEY,
+    PROOF_EVIDENCE_KEY,
+    AdvisoryCheck,
+    DiagnosticResult,
+)
+from qwed_new.core.failure_cause import CAUSES, diagnostic_for
+from qwed_new.core.translation_record import RAW_LLM_OUTPUT_KEY
+
+_PROVENANCE_KEYS = ("provider_used", "translation_model")
+
+
+def raw_llm_output_of(result: Any) -> Any:
+    """The audit record a control-plane result carries (#578), or None."""
+    raw = result.get(RAW_LLM_OUTPUT_KEY) if isinstance(result, dict) else None
+    return raw if isinstance(raw, str) else None
 
 
 def guard_diagnostic(result: dict, *, route: str, passed: str, failed: str) -> DiagnosticResult:
@@ -103,12 +120,28 @@ def logic_diagnostic(result: dict) -> DiagnosticResult:
     - VACUOUS (constraints that cannot hold together), SAT (constraints with
       no claim: one satisfying assignment proves nothing) and UNSAT are
       UNVERIFIABLE.
+    - A request stopped for a named cause (#519: no provider, a failed
+      translation, a refusal, a policy block) has that cause's verdict.
     - Anything else (an error) is BLOCKED.
 
     The verdict covers the translated constraints only (see ``_logic_scope``).
+    The model's translation goes on the result for the audit row only, never
+    into its fields (#578).
     """
+    fields = {key: value for key, value in result.items() if key != RAW_LLM_OUTPUT_KEY}
+    return _logic_verdict(fields).with_audit_record(raw_llm_output_of(result))
+
+
+def _logic_verdict(result: dict) -> DiagnosticResult:
+    """``logic_diagnostic``'s verdict, for a result without the audit record."""
     fields = {**result, **_logic_scope(result)}
     status = result.get("status", "ERROR")
+    cause = result.get("constraint_id")
+    if status in ("ERROR", "BLOCKED") and cause in CAUSES:
+        # Stopped before the solver for a named cause (#519): no provider or
+        # a failed translation is UNVERIFIABLE, a refusal or a policy block
+        # BLOCKED, as on every route.
+        return diagnostic_for(cause, result.get("error"), developer_fields=fields)
     if status == "VALID":
         return DiagnosticResult.verified(
             "The claim follows from the logic constraints",
@@ -146,18 +179,58 @@ def natural_language_diagnostic(result: Any) -> DiagnosticResult:
     """The verdict for a control-plane result.
 
     The control plane attaches the DiagnosticResult it enforced (signed and
-    attested for decided verdicts, #437), so it is used as produced. Results
-    without one (security or policy blocks, non-math queries, errors) fall back
-    to the fail-closed legacy mapping, which can never yield VERIFIED.
+    attested for decided verdicts, #437), and the one for a request it stopped
+    (a refusal, a policy block, no provider, a failed translation: #519), so
+    it is used as produced. Results without one (non-math queries) fall back
+    to the fail-closed legacy mapping, which can never yield VERIFIED. A
+    non-math result was still decided by a translation, so it names the
+    provider and model, as a decided one does (#585). The model's translation
+    goes on the result for the audit row only (#578).
     """
+    dr = _natural_language_verdict(result)
+    fields = dr.developer_fields
+    if isinstance(result, dict) and "diagnostic" not in result:
+        fields = {**fields, **{key: result[key] for key in _PROVENANCE_KEYS if key in result}}
+    return dr.with_audit_record(raw_llm_output_of(result), developer_fields=fields)
+
+
+def _with_proof_encoding(dr: DiagnosticResult, result: dict) -> DiagnosticResult:
+    """``dr`` with how the control plane computed its proof_ref (#578):
+    ``from_dict`` reads neither, so the token signed for it would name no
+    encoding and its audit row would store no evidence.
+
+    Only on a result with a proof_ref. The encoding only if it is the one
+    QWED writes; the evidence only if its SHA-256 is the proof_ref."""
+    if dr.proof_ref is None:
+        return dr
+    encoding = PROOF_ENCODING if result.get(PROOF_ENCODING_KEY) == PROOF_ENCODING else None
+    evidence = result.get(PROOF_EVIDENCE_KEY)
+    if not (isinstance(evidence, str) and _hashes_to(evidence, dr.proof_ref)):
+        evidence = None
+    if encoding is None and evidence is None:
+        return dr
+    return dr.with_proof_origin(encoding, dr.legacy_source, evidence)
+
+
+def _hashes_to(text: str, proof_ref: str) -> bool:
+    try:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return False
+    return proof_ref == f"sha256:{digest}"
+
+
+def _natural_language_verdict(result: Any) -> DiagnosticResult:
+    """``natural_language_diagnostic``'s verdict, before provenance."""
     if isinstance(result, dict) and "diagnostic" in result:
         try:
-            return DiagnosticResult.from_dict(result["diagnostic"])
+            dr = DiagnosticResult.from_dict(result["diagnostic"])
         except (TypeError, ValueError, KeyError, AttributeError):
             return DiagnosticResult.blocked(
                 "Verification blocked — control plane returned a malformed diagnostic",
                 {"constraint_id": "api.natural_language.malformed_diagnostic"},
             )
+        return _with_proof_encoding(dr, result)
     verification_result = result.get("verification", {}) if isinstance(result, dict) else {}
     try:
         return DiagnosticResult.from_legacy_dict(verification_result, engine="math")

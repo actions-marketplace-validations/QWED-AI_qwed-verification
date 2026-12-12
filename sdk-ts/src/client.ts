@@ -21,6 +21,7 @@ import {
 import {
     DEFAULT_ISSUER,
     JWKS_PATH,
+    keyFetchRefusal,
     Jwks,
     KeyMismatchError,
     checkAdmission,
@@ -42,6 +43,16 @@ const JWKS_MIN_REFRESH_MS = 30_000;
 // ============================================================================
 // Errors
 // ============================================================================
+
+/** Whether a pinned key can verify a token: an ES256 P-256 key with the kid a token names. */
+function isUsablePin(key: unknown): boolean {
+    if (!key || typeof key !== 'object') return false;
+    const jwk = key as Record<string, unknown>;
+    return jwk.kty === 'EC' && jwk.crv === 'P-256'
+        && typeof jwk.x === 'string' && jwk.x !== '' && typeof jwk.y === 'string' && jwk.y !== ''
+        && typeof jwk.kid === 'string' && jwk.kid !== ''
+        && (jwk.alg === undefined || jwk.alg === 'ES256');
+}
 
 export class QWEDError extends Error {
     constructor(
@@ -83,8 +94,20 @@ export class QWEDClient {
     private jwksAttemptedAt = 0;
     private jwksError?: unknown;
     private jwksFetch?: Promise<Jwks>;
+    /** Keys the caller pinned (#735): used in place of fetched ones, always. */
+    private pinnedJwks?: Jwks;
 
     constructor(options: QWEDClientOptions) {
+        if (options.jwks !== undefined) {
+            const keys: unknown = options.jwks?.keys;
+            if (!Array.isArray(keys) || !keys.some(isUsablePin)) {
+                // A client pinned to no key that can verify a token would
+                // refuse every one: better said when it is made.
+                throw new QWEDError('The pinned jwks holds no usable ES256 P-256 key', 'QWED-ATTEST-003');
+            }
+            // A copy: changing the caller's object does not change the keys trusted.
+            this.pinnedJwks = JSON.parse(JSON.stringify(options.jwks)) as Jwks;
+        }
         this.apiKey = options.apiKey;
         this.baseUrl = (options.baseUrl || 'http://localhost:8000').replace(/\/$/, '');
         this.timeout = options.timeout || 30000;
@@ -106,6 +129,11 @@ export class QWEDClient {
      * without a request, unless `refresh`.
      */
     async getJwks(refresh = false): Promise<Jwks> {
+        // Pinned keys are the keys: never fetched, refresh or not (#735).
+        if (this.pinnedJwks) {
+            // A copy: what the caller does with it does not change the pins.
+            return JSON.parse(JSON.stringify(this.pinnedJwks)) as Jwks;
+        }
         const stale = Date.now() - this.jwksFetchedAt > JWKS_MAX_AGE_MS;
         if (this.jwks && !refresh && !stale) {
             return this.jwks;
@@ -131,10 +159,18 @@ export class QWEDClient {
     }
 
     private async fetchJwks(): Promise<Jwks> {
+        // Not over plain http from another machine (#735): no request is
+        // made, and no option turns this off. Such a client pins its keys.
+        const refusal = keyFetchRefusal(this.baseUrl);
+        if (refusal !== undefined) {
+            throw new QWEDError(refusal, 'QWED-ATTEST-002');
+        }
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.timeout);
         try {
-            const response = await fetch(`${this.baseUrl}${JWKS_PATH}`, { signal: controller.signal });
+            // No redirects: one from an allowed server could lead to plain
+            // http on another machine.
+            const response = await fetch(`${this.baseUrl}${JWKS_PATH}`, { signal: controller.signal, redirect: 'error' });
             if (!response.ok) {
                 throw new QWEDError('Attestation keys unavailable', 'QWED-ATTEST-001', response.status);
             }
@@ -169,13 +205,16 @@ export class QWEDClient {
      * this answer's: its `proof_ref`, and the `admission` it carries, which
      * the token must sign (none if it carries none, #321). `query`, when
      * given, must be the statement the verdict
-     * covers. To verify against keys you pinned, call `verifyAttestation`
-     * with your JWKS.
+     * covers. `options.at` checks the token as it stood at that time (#578);
+     * see `verifyAttestation`. To verify against keys you pinned, call
+     * `verifyAttestation` with your JWKS.
      */
     async verifyAttestation(
         result: Pick<VerificationResponse, 'attestation' | 'proof_ref' | 'admission'>,
         query?: string,
-        options: { issuer?: string; leewaySeconds?: number } = {},
+        options: {
+            issuer?: string; leewaySeconds?: number; minVerifierVersion?: string; audience?: string; at?: number | Date;
+        } = {},
     ): Promise<AttestationClaims> {
         // A missing token or proof_ref is an AttestationError, not a network
         // error from the key fetch.
@@ -185,6 +224,9 @@ export class QWEDClient {
             query,
             issuer: options.issuer ?? DEFAULT_ISSUER,
             leewaySeconds: options.leewaySeconds,
+            minVerifierVersion: options.minVerifierVersion,
+            ...(options.audience !== undefined ? { audience: options.audience } : {}),
+            ...(options.at !== undefined ? { at: options.at } : {}),
         });
         const jwks = await this.getJwks();
         let claims: AttestationClaims;
@@ -213,6 +255,8 @@ export class QWEDClient {
      * none.
      */
     private async jwksAfterMismatch(used: Jwks): Promise<Jwks | undefined> {
+        // With pinned keys there are no others to try.
+        if (this.pinnedJwks) return undefined;
         if (this.jwksFetch) return this.jwksFetch;
         if (this.jwks && this.jwks !== used) return this.jwks;
         if (Date.now() - this.jwksAttemptedAt < JWKS_MIN_REFRESH_MS) {
