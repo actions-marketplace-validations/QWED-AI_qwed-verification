@@ -10,7 +10,9 @@ tool or prompt injection succeeds, the data cannot leave your infrastructure.
 """
 import logging
 import re
-from typing import Dict, Any, List, Optional
+import unicodedata
+from itertools import product
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
 from qwed_new.guards.canonical_text import decoded_json, reading_copies
@@ -33,8 +35,9 @@ _BRACKETED_HOST = re.compile(r"\[[0-9A-Fa-f:.]+(?:%25[0-9A-Za-z._~-]+)?\](?::[0-
 
 _PII_PATTERNS: Dict[str, re.Pattern] = {
     "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    # Credit card: contiguous digits only — formatted numbers are
-    # caught by normalising the payload in _scan_payload_for_pii
+    # Credit card: contiguous digits only. Formatted numbers are caught by
+    # normalising the payload in _scan_payload_for_pii, and numbers inside
+    # other text by _CARD_IN_TEXT.
     "CREDIT_CARD": re.compile(
         r"\b(?:4[0-9]{12}(?:[0-9]{3})?|"           # Visa
         r"5[1-5][0-9]{14}|"                         # MasterCard
@@ -74,6 +77,192 @@ _PII_PATTERNS["EMAIL"] = RunSearch(
     _PII_PATTERNS["EMAIL"], r"\b(?=[A-Za-z0-9._%+\-])", r"[A-Za-z0-9._%+\-]*"
 )
 _PII_PATTERNS["JWT"] = RunSearch(_PII_PATTERNS["JWT"], r"\beyJ", r"[a-z0-9_-]*")
+
+# --- The same data inside other text ---
+#
+# The patterns above ask for a word boundary ("\b") around a match, and a
+# letter, a digit or "_" next to it is not one: "ssn_123-45-6789". The
+# CREDIT_CARD pattern is searched in the text with its spaces and hyphens
+# removed, which joins a number to the words around it
+# ("Card4111111111111111"). So these types are searched for a second time, in
+# the text as it is, with only the neighbours refused that would make it
+# something else. What a pattern above finds is still reported.
+
+_DASHES = r"\-\u2010-\u2015\u2212"
+_GAP = rf"[\s{_DASHES}]{{0,3}}"
+_MARKED_GAP = rf"[\s{_DASHES}._/]{{1,3}}"
+
+# Cards in the groups printed on them: 4-4-4-4, and 4-6-5 (or 4-4-4-3) for
+# Amex. Spaces and dashes may separate any of the groups; ".", "/" and "_"
+# must separate all of them, so that a decimal such as 4111.111111111111 is
+# not read as groups. Written as a lookahead, to try every start: a number
+# may follow digits that look like the start of one.
+_FOUR = (
+    r"(?:4[0-9]{3}|"                                        # Visa
+    r"5[1-5][0-9]{2}|"                                      # MasterCard
+    r"222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720|"
+    r"6011|65[0-9]{2})"                                     # Discover
+)
+_AMEX = r"3[47][0-9]{2}"
+_CARD_IN_TEXT = re.compile(
+    r"(?<![0-9])(?=("
+    r"4[0-9]{12}|"                                          # Visa, 13 digits
+    + "|".join(
+        rf"{_FOUR}(?:{gap}[0-9]{{4}}){{3}}|"
+        rf"{_AMEX}{gap}[0-9]{{6}}{gap}[0-9]{{5}}|"
+        rf"{_AMEX}{gap}[0-9]{{4}}{gap}[0-9]{{4}}{gap}[0-9]{{3}}"
+        for gap in (_GAP, _MARKED_GAP)
+    )
+    + r")(?![0-9]))"
+)
+# What a digit adds to the Luhn sum when it is doubled.
+_LUHN_DOUBLED = (0, 2, 4, 6, 8, 1, 3, 5, 7, 9)
+
+# An IBAN, whole or in the groups of four it is printed in, after anything
+# but a capital or a digit (or after the word IBAN). Its country gives its
+# length, so capitals after it do not matter.
+_IBAN_IN_TEXT = re.compile(
+    r"(?:(?<![A-Z0-9])|(?<=IBAN))(?=([A-Z]{2}[0-9]{2}"
+    rf"(?:[\s{_DASHES}._/]{{0,3}}[A-Z0-9]{{4}}){{2,7}}(?:[\s{_DASHES}._/]{{0,3}}[A-Z0-9]{{1,3}})?))"
+)
+_IBAN_LENGTHS = {
+    country: length
+    for length, countries in {
+        15: "NO", 16: "BE", 18: "DK FI FK FO GL NL SD", 19: "MK SI",
+        20: "AT BA EE KZ LT LU MN XK", 21: "CH HR LI LV",
+        22: "BG BH CR DE GB GE IE ME RS VA", 23: "AE GI IL IQ OM SO TL",
+        24: "AD CZ ES MD PK RO SA SE SK TN VG", 25: "LY PT ST", 26: "IS TR",
+        27: "BI DJ FR GR IT MC MR SM", 28: "AL AZ BY CY DO GT HN HU LB NI PL SV",
+        29: "BR EG PS QA UA", 30: "JO KW MU YE", 31: "MT SC", 32: "LC", 33: "RU",
+    }.items()
+    for country in countries.split()
+}
+
+_SSN_IN_TEXT = re.compile(rf"(?<!\d)\d{{3}}[{_DASHES}]\d{{2}}[{_DASHES}]\d{{4}}(?!\d)")
+_AWS_KEY_IN_TEXT = re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])")
+# After a letter or a digit only when the second segment starts as a JSON
+# object too, since "surveyJson.items.first" is no token.
+_JWT_RUN = r"[A-Za-z0-9_-]"
+_JWTS_IN_TEXT = (
+    RunSearch(
+        re.compile(rf"(?<![A-Za-z0-9])eyJ{_JWT_RUN}+\.{_JWT_RUN}+\.{_JWT_RUN}+", re.IGNORECASE),
+        r"(?<![A-Za-z0-9])eyJ", rf"{_JWT_RUN}*",
+    ),
+    RunSearch(re.compile(rf"eyJ{_JWT_RUN}+\.eyJ{_JWT_RUN}+\.{_JWT_RUN}+"), r"eyJ", rf"{_JWT_RUN}*"),
+)
+# The first part of anything written "a.b.c", where b or c may be empty but not
+# both: an encrypted token may have an empty second part, an unsecured one has
+# an empty third, and a header shown with "..." after it is no token.
+_FIRST_PART = re.compile(
+    rf"(?<!{_JWT_RUN}){_JWT_RUN}+(?=\.(?:{_JWT_RUN}*\.{_JWT_RUN}|{_JWT_RUN}+\.))"
+)
+
+_BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_ANY_BYTE = bytes(range(256))
+_JSON_SPACE = b" \t\n\r"
+
+
+def _in_base64(byte_sets: List[Iterable[int]]) -> str:
+    """The pattern for bytes, each one of a set, as base64 writes them from
+    the start of a group: three bytes make four characters. The last group is
+    filled with any bytes. Each character is matched on its own, so for two
+    bytes of a set a mix of their bits passes too: for JSON's white space, "!"
+    or a control character, which JSON does not allow in its place."""
+    sets = byte_sets + [_ANY_BYTE] * (-len(byte_sets) % 3)
+    written = []
+    for at in range(0, len(sets), 3):
+        one, two, three = sets[at:at + 3]
+        for values in (
+            {a >> 2 for a in one},
+            {(a & 3) << 4 | b >> 4 for a in one for b in two},
+            {(b & 15) << 2 | c >> 6 for b in two for c in three},
+            {c & 63 for c in three},
+        ):
+            written.append(_JWT_RUN if len(values) == 64 else
+                           "[" + "".join(re.escape(_BASE64[value]) for value in sorted(values)) + "]")
+    return "".join(written)
+
+
+def _member_in_base64(names: Iterable[bytes]) -> "re.Pattern[str]":
+    """Finds a JSON member with one of *names* in base64: the quoted name, any
+    white space and the colon, at each of the three places in a group where
+    it can start."""
+    spaces = [_JSON_SPACE]
+    ends = "|".join(_in_base64(spaces * count + [b":"]) for count in range(3))
+    # By their first group, which rules out nearly every place in a text.
+    rests: Dict[str, List[str]] = {}
+    for name, before in product(names, range(3)):
+        start = [_ANY_BYTE] * before + [bytes([byte]) for byte in b'"' + name + b'"']
+        room = -len(start) % 3
+        found = rests.setdefault(_in_base64(start[:3]), [])
+        # The colon is in the group the name ends in, or in a later one.
+        found += [_in_base64(start[3:] + spaces * count + [b":"]) for count in range(room)]
+        found.append(f"{_in_base64(start[3:] + spaces * room)}(?:{_in_base64(spaces * 3)})*(?:{ends})")
+    return re.compile("|".join(f"{first}(?:{'|'.join(rest)})" for first, rest in rests.items()))
+
+
+# The member that the header of every token has (RFC 7515 and 7516). JSON may
+# write each of its letters as an escape.
+_ALG_MEMBER = _member_in_base64([
+    b"".join(letters) for letters in product(
+        (b"a", rb"\u0061"), (b"l", rb"\u006c", rb"\u006C"), (b"g", rb"\u0067"),
+    )
+])
+
+
+def _jwts(text: str) -> List[str]:
+    """The tokens in *text*: found by how they look, or by an "alg" member in
+    their first part, whatever their claims are and whatever is before them."""
+    by_header = [part for part in _FIRST_PART.findall(text) if _ALG_MEMBER.search(part)]
+    return max(by_header, *(search.findall(text) for search in _JWTS_IN_TEXT), key=len)
+
+
+def _passes_luhn(digits: str) -> bool:
+    """Whether *digits* ends in the check digit every card number has."""
+    values = [int(digit) for digit in reversed(digits)]
+    return (sum(values[::2]) + sum(_LUHN_DOUBLED[value] for value in values[1::2])) % 10 == 0
+
+
+def _is_iban(text: str) -> bool:
+    """Whether *text* starts with an IBAN of a known country: its first
+    characters, as many as that country uses, have valid check digits."""
+    length = _IBAN_LENGTHS.get(text[:2])
+    if length is None or len(text) < length:
+        return False
+    return int("".join(str(int(char, 36)) for char in text[4:length] + text[:4])) % 97 == 1
+
+
+def _ascii_digits(text: str) -> str:
+    """*text* with the digits of other scripts written as 0 to 9."""
+    if text.isascii():
+        return text
+    return text.translate({
+        ord(char): str(unicodedata.decimal(char))
+        for char in set(text) if char.isdecimal() and not char.isascii()
+    })
+
+
+def _checked(pattern: re.Pattern, text: str, is_valid: Callable[[str], bool]) -> List[str]:
+    """What *pattern* finds in *text*, without its separators, where
+    *is_valid* accepts it. Without the check digits, many more ordinary
+    numbers and hashes would be reported."""
+    found: List[str] = []
+    end = 0
+    for match in pattern.finditer(_ascii_digits(text)):
+        value = re.sub(r"[^A-Z0-9]", "", match.group(1))
+        if match.start() >= end and is_valid(value):
+            found.append(value)
+            end = match.end(1)
+    return found
+
+
+_IN_TEXT: Dict[str, Callable[[str], List[str]]] = {
+    "CREDIT_CARD": lambda text: _checked(_CARD_IN_TEXT, text, _passes_luhn),
+    "IBAN": lambda text: _checked(_IBAN_IN_TEXT, text, _is_iban),
+    "SSN": _SSN_IN_TEXT.findall,
+    "AWS_ACCESS_KEY": _AWS_KEY_IN_TEXT.findall,
+    "JWT": _jwts,
+}
 
 _DEFAULT_PII_CHECKS = frozenset(k for k in _PII_PATTERNS if k != "PASSPORT")
 
@@ -288,8 +477,10 @@ class ExfiltrationGuard:
         """Scan payload string for PII matches. Returns list of findings."""
         findings: List[Dict[str, Any]] = []
         # The payload as written and as a reader sees it, with invisible
-        # characters read through (GHSA-v3m4). Card numbers are also read
-        # with spaces and hyphens removed, to catch "4111 1111 1111 1111".
+        # characters read through (GHSA-v3m4). Card numbers are read with
+        # spaces and hyphens removed, to catch "4111 1111 1111 1111" and any
+        # other grouping on its own, and in the text as it is, to catch one
+        # with words or digits around it.
         copies = reading_copies(payload)
         # A JSON payload may write characters as escapes (a zero-width
         # space, a digit): its strings are read too.
@@ -301,6 +492,9 @@ class ExfiltrationGuard:
         for pii_type, pattern in self._pii_patterns.items():
             texts = card_copies if pii_type == "CREDIT_CARD" else copies
             matches = max((pattern.findall(text) for text in texts), key=len)
+            # A caller's own pattern under the same name is searched as given.
+            if pii_type in _IN_TEXT and pattern is _PII_PATTERNS[pii_type]:
+                matches = max((matches, *map(_IN_TEXT[pii_type], copies)), key=len)
             if matches:
                 findings.append({
                     "type": pii_type,

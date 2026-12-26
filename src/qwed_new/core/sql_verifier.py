@@ -30,14 +30,18 @@ from .sql_filter_check import (
     _unrestricted_or_operand,
     setting_dependent_tokens,
 )
+from .sql_dialects import each_in_declared_dialect, in_declared_dialect
 from .sql_executable_comments import expand_executable_comments, has_executable_comment
 from .sql_extension_operators import extension_operators
 from .sql_function_catalogue import REACHING_TYPED_FUNCTIONS, TYPED_FUNCTIONS, built_in_only_elsewhere
+from .sql_join_columns import natural_join_reads, unnamed_reads
 from .sql_schema_scope import COLUMN_MISSING, TABLE_MISSING, declared_schema, schema_scope_issues
+from .sql_set_operations import order_modifiers
+from .sql_star_columns import aliases_to_tables, star_reads
+from .sql_statement_bodies import nested_statements
 from .sql_work_bounds import (
     MAX_AST_NODES,
     MAX_QUERY_CHARS,
-    enclosing_selects,
     query_too_long,
     too_large,
     tree_too_large,
@@ -73,6 +77,9 @@ UNKNOWN_FUNCTION = "unknown_function"
 # be always true, so the query is not admitted, though nothing proves malice.
 UNEVALUATED_PREDICATE = "unevaluated_constant_predicate"
 UNRESTRICTED_OR = "unrestricted_or_operand"
+# A NATURAL JOIN may compare a protected column that cannot be seen (GHSA-p7q5).
+CONSTRAINT_UNKNOWN_JOIN_COLUMNS = "sql_verifier.unknown_join_columns"
+UNKNOWN_JOIN_COLUMNS = "unknown_join_columns"
 
 # MySQL and MariaDB run the body of /*! ... */, /*!NNNNN ... */ and MariaDB's
 # /*M! ... */ comments; other engines, and SQLGlot, treat them as comments, so
@@ -1017,42 +1024,6 @@ def _unevaluated_data_free_predicates(parsed: exp.Expression):
             yield predicate
 
 
-def _passes_columns_through(query: Optional[exp.Expression]) -> bool:
-    """Whether the subquery or bracketed join *query* gives its alias every
-    column of the tables in it: anything but a SELECT, or a set operation
-    of SELECTs, whose select list names its columns."""
-    query = _unparen(query)
-    if isinstance(query, exp.Subquery):
-        return _passes_columns_through(query.this)
-    if isinstance(query, exp.Select):
-        return any(
-            isinstance(item, exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star))
-            for item in query.expressions
-        )
-    if isinstance(query, (exp.Union, exp.Except, exp.Intersect)):
-        return _passes_columns_through(query.this) or _passes_columns_through(query.expression)
-    return True
-
-
-def _aliases_to_tables(parsed: exp.Expression) -> Dict[str, Set[str]]:
-    """Each table name and alias in *parsed* with the tables of the database
-    it stands for (GHSA-xpfc). An alias used for several tables (one in a
-    subquery) stands for each, and the alias of a bracketed join, or of a
-    subquery that selects a star, for every table in it."""
-    mapping: Dict[str, Set[str]] = {}
-    for tbl in parsed.find_all(exp.Table):
-        real = tbl.name.lower()
-        mapping.setdefault(real, set()).add(real)
-        if tbl.alias:
-            mapping.setdefault(tbl.alias.lower(), set()).add(real)
-    for subquery in parsed.find_all(exp.Subquery):
-        if subquery.alias and _passes_columns_through(subquery.this):
-            mapping.setdefault(subquery.alias.lower(), set()).update(
-                tbl.name.lower() for tbl in subquery.find_all(exp.Table)
-            )
-    return mapping
-
-
 @dataclass
 class SQLIssue:
     """A detected SQL security issue."""
@@ -1221,8 +1192,11 @@ class SQLVerifier:
             return CONSTRAINT_UNEVALUATED_PREDICATE
         if UNRESTRICTED_OR in issue_types:
             return CONSTRAINT_UNRESTRICTED_OR
+        if UNKNOWN_JOIN_COLUMNS in issue_types:
+            return CONSTRAINT_UNKNOWN_JOIN_COLUMNS
         return CONSTRAINT_SQL_VALID if is_valid else CONSTRAINT_COMPLEXITY_LIMIT_EXCEEDED
 
+    @in_declared_dialect
     def verify_sql(
         self, 
         query: str, 
@@ -1329,14 +1303,15 @@ class SQLVerifier:
 
         if tree_too_large(parsed_query, self.max_ast_nodes):
             return too_large("syntax tree nodes", self.max_ast_nodes)
+        order_modifiers(parsed_query)  # the evidence holds the tree
 
         # 2..7 Analysis — unexpected failures fail closed as execution errors.
         try:
             issues: List[SQLIssue] = []
 
-            issues.extend(self._check_command_type(parsed_query))
+            issues.extend(self._check_command_type(parsed_query, dialect))
             issues.extend(self._check_dangerous_functions(parsed_query, analysed, dialect))
-            issues.extend(self._check_column_access(parsed_query))
+            issues.extend(self._check_column_access(parsed_query, dialect))
             # The query as given: the stacked check expands executable
             # comments itself, and must also see what expansion hides.
             issues.extend(self._check_injection_patterns(parsed_query, query, dialect, schema_ddl))
@@ -1348,6 +1323,8 @@ class SQLVerifier:
 
             if schema_ddl:
                 issues.extend(self._validate_against_schema(parsed_query, schema_ddl, dialect))
+            else:
+                issues.extend(self._check_natural_joins(parsed_query, {}, dialect))
         except Exception as exc:  # noqa: BLE001 — fail-closed by design
             return DiagnosticResult.blocked(
                 agent_message=(
@@ -1471,7 +1448,7 @@ class SQLVerifier:
     # Command Type Checking
     # =========================================================================
     
-    def _check_command_type(self, parsed_query: exp.Expression) -> List[SQLIssue]:
+    def _check_command_type(self, parsed_query: exp.Expression, dialect: str) -> List[SQLIssue]:
         """Blocked command types anywhere in the tree, not only at the root:
         a DELETE in a CTE runs too (GHSA-6p94). The root must be a read-only
         query, or with destructive ops a query or a data change (GHSA-4527).
@@ -1479,22 +1456,33 @@ class SQLVerifier:
         issues = []
         node_types = {type(item[0] if isinstance(item, tuple) else item) for item in parsed_query.walk()}
         admin = tuple(self.ADMIN_COMMANDS)
+        destructive = set() if self.allow_destructive else node_types & self.DESTRUCTIVE_COMMANDS
+        admin_types = {t for t in node_types if issubclass(t, admin)}
 
-        if not self.allow_destructive:
-            for query_type in sorted(node_types & self.DESTRUCTIVE_COMMANDS, key=lambda c: c.__name__):
-                issues.append(SQLIssue(
-                    severity="CRITICAL",
-                    issue_type="destructive_command",
-                    description=f"Destructive command '{query_type.__name__}' blocked. Only SELECT is allowed.",
-                    recommendation="Use parameterized API endpoints for data modification."
-                ))
+        for query_type in sorted(destructive, key=lambda c: c.__name__):
+            issues.append(SQLIssue(
+                severity="CRITICAL",
+                issue_type="destructive_command",
+                description=f"Destructive command '{query_type.__name__}' blocked. Only SELECT is allowed.",
+                recommendation="Use parameterized API endpoints for data modification."
+            ))
 
-        for query_type in sorted({t for t in node_types if issubclass(t, admin)}, key=lambda c: c.__name__):
+        for query_type in sorted(admin_types, key=lambda c: c.__name__):
             issues.append(SQLIssue(
                 severity="CRITICAL",
                 issue_type="admin_command",
                 description=f"Administrative command '{query_type.__name__}' blocked.",
                 recommendation="Administrative operations must be performed through secure channels."
+            ))
+
+        # A type reported above keeps that reason only.
+        reported = {t.__name__ for t in destructive | admin_types}
+        for name in sorted(set(nested_statements(parsed_query, dialect, self.allow_destructive)) - reported):
+            issues.append(SQLIssue(
+                severity="CRITICAL",
+                issue_type="admin_command",
+                description=f"'{name}' stands where only a query may; it is blocked.",
+                recommendation="Use a query as the body of each CTE and subquery."
             ))
 
         root_type = type(statement_root(parsed_query))
@@ -1575,20 +1563,43 @@ class SQLVerifier:
     # Column Access Control
     # =========================================================================
     
-    def _check_column_access(self, parsed_query: exp.Expression) -> List[SQLIssue]:
-        """Check for access to sensitive columns."""
-        issues = []
+    def _check_column_access(self, parsed_query: exp.Expression, dialect: str) -> List[SQLIssue]:
+        """Check for access to sensitive columns, as a column or in a form
+        that has no column node (sql_join_columns)."""
+        issues = [
+            self._sensitive(f"{how} reads sensitive column '{name}'.")
+            for name, how in unnamed_reads(parsed_query, self.blocked_columns, dialect)
+        ]
         
         for column in parsed_query.find_all(exp.Column):
             col_name = column.name.lower()
             if col_name in self.blocked_columns:
-                issues.append(SQLIssue(
-                    severity="CRITICAL",
-                    issue_type="sensitive_column_access",
-                    description=f"Access to sensitive column '{col_name}' is forbidden.",
-                    recommendation="Remove sensitive column from query or request elevated permissions."
-                ))
+                issues.append(self._sensitive(f"Access to sensitive column '{col_name}' is forbidden."))
         
+        return issues
+
+    @staticmethod
+    def _sensitive(description: str) -> SQLIssue:
+        return SQLIssue(
+            severity="CRITICAL",
+            issue_type="sensitive_column_access",
+            description=description,
+            recommendation="Remove sensitive column from query or request elevated permissions.",
+        )
+
+    def _check_natural_joins(
+        self, parsed_query: exp.Expression, tables: Dict[str, Set[str]], dialect: str
+    ) -> List[SQLIssue]:
+        """NATURAL JOINs that compare a sensitive column, or may (GHSA-p7q5)."""
+        names, unclear = natural_join_reads(parsed_query, self.blocked_columns, tables, dialect)
+        issues = [self._sensitive(f"A NATURAL JOIN compares sensitive column '{name}'.") for name in names]
+        if unclear:
+            issues.append(SQLIssue(
+                severity="CRITICAL",
+                issue_type=UNKNOWN_JOIN_COLUMNS,
+                description="A NATURAL JOIN may compare a sensitive column: the columns it joins on are not known.",
+                recommendation="Name the columns with ON or USING, or declare the tables in schema_ddl.",
+            ))
         return issues
     
     # =========================================================================
@@ -1914,6 +1925,7 @@ class SQLVerifier:
         tables_in_schema = declared.by_name
         issues.extend(self._check_star_sensitive_columns(parsed_query, tables_in_schema))
         issues.extend(self._check_whole_row_references(parsed_query, tables_in_schema, dialect))
+        issues.extend(self._check_natural_joins(parsed_query, tables_in_schema, dialect))
 
         return issues
 
@@ -1944,7 +1956,7 @@ class SQLVerifier:
         selects a star, for every table in it.
         """
         issues: List[SQLIssue] = []
-        alias_to_tables = _aliases_to_tables(parsed_query)
+        alias_to_tables = aliases_to_tables(parsed_query)
 
         def exposes(t_names: Set[str], how: str) -> None:
             for t_name in sorted(t_names):
@@ -1998,62 +2010,25 @@ class SQLVerifier:
     def _check_star_sensitive_columns(
         self, parsed_query: exp.Expression, tables_in_schema: Dict[str, Set[str]]
     ) -> List[SQLIssue]:
-        """Expand ``SELECT *`` / ``t.*`` against the declared schema and apply the
-        sensitive-column denylist to the expansion (GHSA-6cpx).
-
-        The named-column check never sees a star, so ``SELECT * FROM users`` was
-        admitted even when the schema declares a sensitive column like
-        ``password``. Resolve each star to the columns of the table(s) it covers
-        and block it when any of those columns is sensitive.
-        """
-        issues: List[SQLIssue] = []
-
-        # alias (and bare name) -> real table names, for resolving stars
-        # (GHSA-xpfc): see _aliases_to_tables.
-        alias_to_tables = _aliases_to_tables(parsed_query)
-        enclosing = enclosing_selects(parsed_query)
-        tables = list(parsed_query.find_all(exp.Table))
-        by_select: Dict[int, List[exp.Table]] = {}
-        for t in tables:
-            by_select.setdefault(id(enclosing[id(t)]), []).append(t)
-        covered_by: Dict[int, List[str]] = {}
-
-        for star in parsed_query.find_all(exp.Star):
-            parent = star.parent
-            if isinstance(parent, exp.Column) and parent.table:
-                covered = sorted(alias_to_tables.get(parent.table.lower(), set()))
-            else:
-                select = enclosing[id(star)]
-                # Each table of the SELECT, and every table its alias or name
-                # stands for anywhere in the query, as main read it.
-                if id(select) not in covered_by:
-                    covered_by[id(select)] = sorted({
-                        name
-                        for t in (tables if select is None else by_select.get(id(select), []))
-                        for name in {t.name.lower()} | alias_to_tables.get((t.alias or t.name).lower(), set())
-                    })
-                covered = covered_by[id(select)]
-
-            for t_name in covered:
-                if not t_name:
-                    continue
-                schema_cols = tables_in_schema.get(t_name)
-                if schema_cols is None:
-                    continue  # unknown table is handled by the existence check
-                for col in sorted(schema_cols & self.blocked_columns):
-                    issues.append(SQLIssue(
-                        severity="CRITICAL",
-                        issue_type="sensitive_column_access",
-                        description=f"Star selection over '{t_name}' exposes sensitive column '{col}'.",
-                        recommendation="Select only the non-sensitive columns you need; do not use '*' on tables with restricted columns."
-                    ))
-
-        return issues
+        """``SELECT *`` and ``t.*`` over a table with a sensitive column
+        (GHSA-6cpx, sql_star_columns)."""
+        return [
+            SQLIssue(
+                severity="CRITICAL",
+                issue_type="sensitive_column_access",
+                description=f"Star selection over '{table}' exposes sensitive column '{column}'.",
+                recommendation="Select only the non-sensitive columns you need; do not use '*' on tables with restricted columns."
+            )
+            for table, column in star_reads(
+                parsed_query, tables_in_schema, self.blocked_columns, aliases_to_tables(parsed_query)
+            )
+        ]
     
     # =========================================================================
     # Batch Verification
     # =========================================================================
     
+    @each_in_declared_dialect
     def verify_batch(
         self, 
         queries: List[str], 

@@ -40,7 +40,8 @@ from qwed_new.core.sql_schema_scope import (
     _table_issues,
     declared_schema,
 )
-from qwed_new.core.sql_verifier import SQLVerifier, _aliases_to_tables, _parse_query
+from qwed_new.core.sql_star_columns import aliases_to_tables
+from qwed_new.core.sql_verifier import SQLVerifier, _parse_query
 from qwed_new.core.sql_work_bounds import (
     CONSTRAINT_QUERY_TOO_LARGE,
     MAX_AST_NODES,
@@ -344,11 +345,14 @@ def _old_enclosing_select(node):
 
 
 def _old_star_issues(verifier, parsed, tables_in_schema):
-    """What _check_star_sensitive_columns found before: the descriptions."""
-    alias_to_tables = _aliases_to_tables(parsed)
+    """What _check_star_sensitive_columns found before: the descriptions,
+    without the star of a plain COUNT(*), which reads no column (#650)."""
+    alias_to_tables = aliases_to_tables(parsed)
     found = []
     for star in parsed.find_all(exp.Star):
         parent = star.parent
+        if parent is not None and parent.sql().upper() == "COUNT(*)" and not isinstance(parent.parent, exp.Dot):
+            continue
         if isinstance(parent, exp.Column) and parent.table:
             covered = sorted(alias_to_tables.get(parent.table.lower(), set()))
         else:
@@ -385,6 +389,10 @@ STAR_QUERIES = [
     "SELECT * FROM u",
     "SELECT a FROM t",
     "SELECT COUNT(*) FROM t",
+    "SELECT COUNT(* EXCLUDE (a)) FROM t",
+    "SELECT COUNT(*, a) FROM t",
+    "SELECT COUNT(a, *) FROM t",
+    "SELECT x.COUNT(*) FROM t",
     "SELECT * FROM t JOIN u ON t.a = u.a",
     "SELECT * FROM t, u",
     "SELECT * FROM (SELECT * FROM t) s",
@@ -415,7 +423,9 @@ def test_the_star_check_finds_what_it_found(query):
     assert new == old
 
 
-_SELECT_ITEMS = st.sampled_from(["*", "t.*", "u.*", "x.*", "COUNT(*)", "a", "(SELECT * FROM u)", "(SELECT * FROM t) AS s"])
+_SELECT_ITEMS = st.sampled_from(["*", "t.*", "u.*", "x.*", "COUNT(*)", "COUNT(t.*)", "COUNT(DISTINCT *)",
+                                "COUNT(* EXCLUDE (a))", "COUNT(*, a)", "x.COUNT(*)", "a",
+                                "(SELECT * FROM u)", "(SELECT * FROM t) AS s"])
 _SOURCES = st.sampled_from([
     "t", "u", "t x", "u x", "t AS u", "t JOIN u ON 1 = 1", "(SELECT * FROM t) x", "(SELECT * FROM u) x",
     "(SELECT a FROM t) x", "t, u",

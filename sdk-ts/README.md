@@ -105,9 +105,17 @@ console.log(result.deterministic_verdict); // 'SUPPORTED'
 const result = await client.verifySQL(
   'SELECT * FROM users WHERE id = 1',
   'CREATE TABLE users (id INT PRIMARY KEY, name TEXT)',
-  { dialect: 'postgresql' }
+  { dialect: 'postgres' }
 );
 ```
+
+The verdict holds for the dialect you pass, and no other: the same text can
+mean something else in another database (`||` joins text in SQLite and
+PostgreSQL, and is OR in MySQL). **Pass the dialect your database speaks**
+(`'postgres'`, `'mysql'`, `'sqlite'`, ...; sqlglot's names). Without one,
+`verifySQL` sends `'postgres'`, so the verdict is for PostgreSQL only. A
+dialect the server does not know, an empty one included, is refused with
+HTTP 400. QWED does not check which dialect your database speaks.
 
 ## Batch Verification
 
@@ -188,6 +196,32 @@ if (rebuilt !== claims.qwed.proof_hash) {
 - Hash stored canonical text, such as an audit row's `proof_evidence`, as it is: read back, the canonical encoding of 2^64 (`18446744073709552000`) is an integer no double holds exactly, and is refused.
 - A token without `qwed.proof_encoding` has a `proof_ref` in the earlier, Python-specific encoding: these functions do not rebuild it. A `proof_ref` is a commitment under its encoding, not an identifier to compare across encodings ([ADR-006](../docs/adr/ADR-006-proof-ref-versioned-commitment.md)).
 
+### Resolve a Verification Context document
+
+A Verification Context document (spec v1.0 and v1.1) carries two commitments. Both can be rebuilt from the document's JSON text (#781):
+
+```typescript
+import { computeDocumentHash, computeDocumentProofRef, resolveDocumentProofRef } from '@qwed-ai/sdk';
+
+// text: the document as JSON text, as it was received. Not a parsed object.
+if (!(await resolveDocumentProofRef(text))) {
+  throw new Error('the document does not resolve');
+}
+const proofRef = await computeDocumentProofRef(text);
+const documentHash = await computeDocumentHash(text);
+```
+
+- `computeDocumentProofRef(text)` is SHA-256 of the canonical encoding of the document's formal statement and context, without the stored `context.evidence.proof_ref`.
+- `computeDocumentHash(text)` is SHA-256 of the canonical encoding of the whole document without its top-level `attestation`. It is the `document_hash` a v1.1 attestation signs.
+- `resolveDocumentProofRef(text)` is true when the verdict is `VERIFIED` and the stored `proof_ref` is the computed one, character for character. Nothing about the text makes it throw: text that cannot be read does not resolve.
+- All three hash with Web Crypto (global in browsers and Node 19+, `node:crypto` on Node 18). Where there is none, such as a browser page served over plain `http://` from anything but localhost, they reject with the runtime's error, `resolveDocumentProofRef` included: that is not an answer about the document, so it is not `false`.
+- All three take JSON text and read it with the canonical reader, for the reasons given above for `JSON.parse`. The first two throw `DocumentError`, whose `reason` says why.
+
+What resolving does not show:
+
+- **Who issued the document.** Anyone can compute a `proof_ref` and a document hash, an attacker included. A document is the server's only if its attestation verifies against the server's keys and names this document hash. This SDK does not yet check a document's attestation; the Python SDK's `verify_document_attestation` does.
+- **That the document is valid under the spec's JSON Schema.** The server's `/verification-context/resolve` also checks the schema; these functions do not.
+
 To verify offline, or against keys you pinned, call
 `verifyAttestation(token, jwks, { proofRef, query, admission })` with the JWKS you
 hold. A failure throws `AttestationError`. A token says the server reached
@@ -248,6 +282,13 @@ try {
 }
 ```
 
+`new QWEDClient(...)` itself throws `InsecureTransportError` (a
+`QWEDError`, code `QWED-TRANSPORT-001`) for a `baseUrl` that would send the
+API key in clear text to another machine; see [Configuration](#configuration).
+An API request answered with a redirect throws `QWEDError` with code
+`QWED-TRANSPORT-002`: the client does not follow it. A redirect on the
+attestation key fetch is a key fetch failure, `QWED-ATTEST-001`.
+
 ## Types
 
 All types are exported and fully documented:
@@ -277,6 +318,26 @@ const client = new QWEDClient({
   },
 });
 ```
+
+`baseUrl` is an `https://` URL, or `http://` to this machine (`localhost`, a
+loopback address). Any other, such as `http://qwed.example.com`, would send
+the API key and every query in clear text, so the client throws
+`InsecureTransportError` when it is made, before any request (#829). The
+URL is read as `fetch` reads it, so the host checked is the host asked, and
+each request is sent to the URL checked. Write it in full, with `//`: a
+browser reads `/qwed` against the page it is on, and `https:host` too when
+that page is https, so both are refused. For a path on the page's own
+server, pass `new URL('/qwed', location.href).href`.
+Where the network to the server is trusted (a private or container
+network), pass `allowInsecureHttp: true`. It opens `http://` only; other
+schemes are still refused. The attestation keys are still never fetched
+over plain http from another machine, so to verify attestations such a
+client must be given them pinned as `jwks`: without it, `getJwks()` and
+`verifyAttestation()` reject. The client does not follow redirects, which
+could take the key elsewhere, and nothing is sent on: an API request
+answered with a redirect throws `QWEDError` with code `QWED-TRANSPORT-002`,
+and a redirect on the attestation key fetch is a key fetch failure
+(`QWED-ATTEST-001`).
 
 ## Building from source
 

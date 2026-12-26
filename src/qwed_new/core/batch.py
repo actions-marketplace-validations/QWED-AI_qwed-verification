@@ -19,7 +19,9 @@ from enum import Enum
 from datetime import datetime
 
 from qwed_new.core.diagnostics import admission_decision, merge_diagnostic_result
+from qwed_new.core.math_context import math_context_refusal
 from qwed_new.core.math_worker import _setting as _numeric_setting
+from qwed_new.core.sql_dialects import DEFAULT_ROUTE_DIALECT, OMITTED_DIALECT_WARNING, resolve_dialect
 from qwed_new.core.route_diagnostics import logic_diagnostic, natural_language_diagnostic
 from qwed_new.core.trust import attest_and_enforce
 
@@ -73,6 +75,9 @@ class BatchItem:
     raw_llm_output: Optional[str] = None
     # The text the item's proof_ref hashes, for its audit row only (#578).
     proof_evidence: Optional[str] = None
+    # Set while its audit row is not written: get_job_results then shows it as
+    # pending, since no verdict is returned without its row.
+    unaudited: bool = False
 
 
 @dataclass
@@ -169,6 +174,10 @@ class BatchVerificationService:
         
         batch_items = []
         for idx, item in enumerate(items):
+            # Text only: an item's query is what its audit row and its
+            # token are made from (GHSA-j4mp-cg2p-3fpf).
+            if not isinstance(item.get("query", ""), str):
+                raise ValueError(f"Batch item {idx}: 'query' must be text")
             batch_items.append(BatchItem(
                 id=f"{job_id}-{idx}",
                 query=item.get("query", ""),
@@ -225,10 +234,15 @@ class BatchVerificationService:
         async def process_item(item: BatchItem) -> None:
             async with semaphore:
                 start_time = time.time()
+                item.unaudited = True
                 # A record left by an earlier run of this job is not this
                 # attempt's (#578).
                 item.raw_llm_output = None
                 item.proof_evidence = None
+                # Nor is its verdict or its error: an attempt that fails has
+                # no verdict, and one that completes has no error.
+                item.result = None
+                item.error = None
                 try:
                     # Bound each item so a stalled verification cannot keep the
                     # job active forever; the timeout is caught below and the
@@ -239,17 +253,19 @@ class BatchVerificationService:
                     )
                     item.result = result
                     item.status = "completed"
-                    job.completed_items += 1
                 except Exception as e:
                     item.error = str(e)
                     item.status = "failed"
-                    job.failed_items += 1
-                    job.completed_items += 1
                     logger.warning(f"Batch item {item.id} failed: {e}")
                 finally:
                     item.latency_ms = (time.time() - start_time) * 1000
                 if audit is not None:
                     await self._audit_item(job, item, audit)
+                # Only now can a poll of the job see it.
+                item.unaudited = False
+                job.completed_items += 1
+                if item.status == "failed":
+                    job.failed_items += 1
                 # The record is for the audit row only; a retained job does
                 # not keep it.
                 item.raw_llm_output = None
@@ -286,8 +302,6 @@ class BatchVerificationService:
             await audit(job, item)
         except Exception as exc:  # any failure fails the item
             logger.exception("Batch item %s audit append failed: %s", item.id, type(exc).__name__)
-            if item.status == "completed":
-                job.failed_items += 1
             item.status = "failed"
             item.result = None
             item.error = "audit persistence failed"
@@ -405,13 +419,18 @@ class BatchVerificationService:
             schema_ddl = item.params.get("schema_ddl")
             if not schema_ddl:
                 raise ValueError("Missing 'schema_ddl'")
+            # As /verify/sql (#556): a dialect that is named must be a
+            # dialect's name, or the item fails with no verdict; one that is
+            # not named is SQLite, and the item's answer says so.
+            dialect_omitted = "dialect" not in item.params
+            dialect = DEFAULT_ROUTE_DIALECT if dialect_omitted else resolve_dialect(item.params["dialect"])
 
             def _verify_sql() -> Dict[str, Any]:
                 verifier = SQLVerifier()
                 result = verifier.verify_sql(
                     item.query,
                     schema_ddl,
-                    dialect=item.params.get("dialect", "sqlite")
+                    dialect=dialect,
                 )
                 dr = attest_and_enforce(result, engine="sql", query=item.query, organization_id=organization_id, admission=admission_decision)
                 item.proof_evidence = dr.proof_evidence
@@ -419,6 +438,8 @@ class BatchVerificationService:
                 # As /verify/sql: a proven-malicious query is VERIFIED but
                 # must not be admitted (#307).
                 serialized["admission"] = admission_decision(dr).value
+                if dialect_omitted:
+                    serialized["warnings"] = [dict(OMITTED_DIALECT_WARNING)]
                 return serialized
 
             return await asyncio.to_thread(_verify_sql)
@@ -434,19 +455,32 @@ class BatchVerificationService:
         left of its job's math budget. An item with no budget left is not run."""
         from qwed_new.core import math_worker
 
+        # The text the engine is given, and so the statement the token
+        # signs (#784): it signed item.query, with the whitespace around it.
+        expression = item.query.strip()
+        # As /verify/math (#783): a context the engine would not apply fails
+        # the item with no verdict; one it applies goes to the engine.
+        # An item with no params, or params of null, has no context. Params
+        # of any other form are not read as none: the item fails.
+        if item.params is not None and type(item.params) is not dict:
+            raise ValueError("Unsupported 'params': it must be an object.")
+        context = (item.params or {}).get("context")
+        refusal = math_context_refusal(expression, context)
+        if refusal:
+            raise ValueError(refusal)
         deadline = _math_deadline.get()
         if deadline is not None and deadline <= time.monotonic():
             dr = math_worker.timeout_result(0.0)
-            dr.developer_fields.update({"query": item.query.strip(), "type": "math", "constraint_id": BATCH_MATH_BUDGET})
+            dr.developer_fields.update({"query": expression, "type": "math", "constraint_id": BATCH_MATH_BUDGET})
         else:
             # Waits for a free worker within the item's limit, so a batch
             # larger than the pool runs in turn rather than being refused.
-            dr = math_worker.run_math("batch", (item.query.strip(),), deadline=deadline)
+            dr = math_worker.run_math("batch", (expression, context), deadline=deadline)
 
         # As /verify/math: a VERIFIED identity is signed and its attestation
         # enforced, and is BLOCKED if signing fails (#271, #320). Admission is
         # decided apart from the verdict, as there (#307).
-        dr = attest_and_enforce(dr, engine="math", query=item.query, organization_id=organization_id, admission=admission_decision)
+        dr = attest_and_enforce(dr, engine="math", query=expression, organization_id=organization_id, admission=admission_decision)
         item.proof_evidence = dr.proof_evidence
         return merge_diagnostic_result(dr) | {"admission": admission_decision(dr).value}
 
@@ -471,10 +505,10 @@ class BatchVerificationService:
                 "id": item.id,
                 "query": item.query[:100],  # Truncate for readability
                 "type": item.verification_type.value,
-                "status": item.status,
-                "result": item.result,
-                "error": item.error,
-                "latency_ms": round(item.latency_ms, 1)
+                "status": "pending" if item.unaudited else item.status,
+                "result": None if item.unaudited else item.result,
+                "error": None if item.unaudited else item.error,
+                "latency_ms": 0.0 if item.unaudited else round(item.latency_ms, 1)
             }
             for item in job.items
         ]

@@ -2,19 +2,19 @@
 
 Official Go SDK for the [QWED Verification Protocol](https://github.com/QWED-AI/qwed-verification).
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/QWED-AI/qwed-verification/sdk-go/v16.svg)](https://pkg.go.dev/github.com/QWED-AI/qwed-verification/sdk-go/v16)
-[![Go Report Card](https://goreportcard.com/badge/github.com/QWED-AI/qwed-verification/sdk-go/v16)](https://goreportcard.com/report/github.com/QWED-AI/qwed-verification/sdk-go/v16)
+[![Go Reference](https://pkg.go.dev/badge/github.com/QWED-AI/qwed-verification/sdk-go/v19.svg)](https://pkg.go.dev/github.com/QWED-AI/qwed-verification/sdk-go/v19)
+[![Go Report Card](https://goreportcard.com/badge/github.com/QWED-AI/qwed-verification/sdk-go/v19)](https://goreportcard.com/report/github.com/QWED-AI/qwed-verification/sdk-go/v19)
 [![CI](https://github.com/QWED-AI/qwed-verification/actions/workflows/ci.yml/badge.svg)](https://github.com/QWED-AI/qwed-verification/actions)
 
 ## Installation
 
 ```bash
-go get github.com/QWED-AI/qwed-verification/sdk-go/v16
+go get github.com/QWED-AI/qwed-verification/sdk-go/v19
 ```
 
 The module lives in the `sdk-go/` subdirectory and tracks the main QWED version
-line, so it carries the `/v16` major-version suffix and is released under
-`sdk-go/vX.Y.Z` tags, such as `go get github.com/QWED-AI/qwed-verification/sdk-go/v16@v16.0.0`.
+line, so it carries the `/v19` major-version suffix and is released under
+`sdk-go/vX.Y.Z` tags, such as `go get github.com/QWED-AI/qwed-verification/sdk-go/v19@v19.0.0`.
 
 ## Quick Start
 
@@ -26,7 +26,7 @@ import (
     "fmt"
     "log"
 
-    qwed "github.com/QWED-AI/qwed-verification/sdk-go/v16"
+    qwed "github.com/QWED-AI/qwed-verification/sdk-go/v19"
 )
 
 func main() {
@@ -171,6 +171,24 @@ client := qwed.NewClient("api-key",
 )
 ```
 
+By default the base URL is an `https://` URL, or `http://` to this machine
+(`localhost`, a loopback address). Any other, such as
+`http://qwed.example.com`, would send the API key and every query in clear
+text, so each request returns an error that wraps `ErrInsecureTransport` and
+nothing is sent (#828). `NewClient` itself returns no error. The URL is read as `net/http` reads it, so the host
+checked is the host asked.
+
+Where the network to the server is trusted (a private or container network),
+add `qwed.WithAllowInsecureHTTP()`. It opens `http://` only; other schemes are
+still refused. The attestation keys are still never fetched over plain http
+from another machine, so to verify attestations such a client must be given
+them with `WithJWKS`.
+
+The client does not follow redirects, which could take the key elsewhere,
+whatever the `CheckRedirect` of a client given with `WithHTTPClient`. Its
+`Transport` is used as it is: a proxy you set there also gets plain http
+requests to this machine. The proxy named by `HTTP_PROXY` does not.
+
 ## Testing with Mocks
 
 The SDK provides a `Verifier` interface for easy mocking:
@@ -212,6 +230,16 @@ if err != nil {
     }
 }
 ```
+
+Without `WithAllowInsecureHTTP`, a base URL that would send the API key in
+clear text to another machine gives each API request an error for which
+`errors.Is(err, qwed.ErrInsecureTransport)` is true; see
+[Client Options](#client-options). The attestation key fetch from
+such a URL (`GetJWKS`, or `VerifyAttestation` with no pinned keys) gives
+`ErrInsecureKeyFetch` instead, with or without the option. An API request answered with a redirect
+gives a `*QWEDError` with code `QWED-TRANSPORT-002`, and nothing is sent on.
+(If its `Location` is not a URL, the error is `net/http`'s own, without that
+code.) A redirect on the attestation key fetch is `ErrKeysUnavailable`.
 
 ## Response Types
 

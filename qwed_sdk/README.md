@@ -127,7 +127,7 @@ print(result.result["verdict"])  # "SUPPORTED"
 
 ### `verify_sql(query, schema_ddl, dialect="sqlite")`
 
-Validate SQL query against a schema.
+Validate SQL query against a schema, read in one dialect.
 
 ```python
 result = client.verify_sql(
@@ -137,6 +137,15 @@ result = client.verify_sql(
 )
 print(result.is_verified)  # True
 ```
+
+The verdict holds for the dialect you pass, and no other: the same text can
+mean something else in another database (`||` joins text in SQLite and
+PostgreSQL, and is OR in MySQL). **Pass the dialect your database speaks**
+(`"postgres"`, `"mysql"`, ...; sqlglot's names, in any case, and
+`"postgresql"` is read as `"postgres"`). The default, `"sqlite"`, means
+SQLite semantics only. A dialect the server does not know is refused with
+HTTP 400, not read as another one. QWED does not check which dialect your
+database speaks.
 
 ### `verify_batch(items)`
 
@@ -304,6 +313,30 @@ claims = client.verify_attestation(result, audience="org:42")
 
 The CLI takes the issuer too: `qwed context validate document.json --server https://qwed.example.com --issuer did:web:qwed.example.com`.
 
+### Plain http to another machine
+
+The client sends your API key with every request, so it is made only for
+`https://`, or `http://` to this machine (`localhost`, a loopback address).
+Any other `base_url` raises `InsecureTransportError` when the client is made,
+before anything is sent. Where the network to the server is trusted (a
+private network, a container network), say so:
+
+```python
+client = QWEDClient(api_key="qwed_...", base_url="http://qwed:8000", allow_insecure_http=True)
+```
+
+That client still fetches no keys in the clear: to verify attestations, pin
+them (`jwks=`, above). The LangChain, LlamaIndex and CrewAI integrations
+take `https://` or this machine only.
+
+Plain http to this machine does not go through a proxy: the clients and the
+CLI ignore `HTTP_PROXY`, `ALL_PROXY` and the system's proxy settings for it
+(#852). Requests over `https://` use the proxy as before.
+
+A client keeps the `base_url` it was made with: `client.base_url` can be read,
+not changed, since these checks were made for that URL. Make another client for
+another server.
+
 ### Verification Context documents
 
 A document's `proof_ref` is a commitment anyone can compute, so it does not
@@ -332,7 +365,8 @@ document is `VERIFIED`, and `ADMIT` if the token also signs `ADMIT` and the
 fresh result is admitted. If it does not, or cannot be run again, the
 document is `BLOCKED`. Maths, code and SQL answers can be run again
 (`engine_inputs`: `schema_ddl` and `dialect` for SQL, `language` for code,
-`context` for maths); any other answer cannot.
+`context` for maths); any other answer cannot. An identity is decided with
+no context, so its `engine_inputs` name none, or an empty one.
 
 The server's routes and the CLI check it too, by default:
 

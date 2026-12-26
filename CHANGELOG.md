@@ -1,1395 +1,893 @@
 # Changelog
 
 All notable changes to the QWED Protocol will be documented in this file.
-Versions 11.0.0 to 12.0.0 are in [docs/CHANGELOG-archive-11-12.md](docs/CHANGELOG-archive-11-12.md),
+Versions 16.0.0 to 17.0.3 are in [docs/CHANGELOG-archive-16-17.md](docs/CHANGELOG-archive-16-17.md),
+15.0.0 to 15.0.1 in [docs/CHANGELOG-archive-15.md](docs/CHANGELOG-archive-15.md),
+13.0.0 to 14.0.0 in [docs/CHANGELOG-archive-13-14.md](docs/CHANGELOG-archive-13-14.md),
+11.0.0 to 12.0.0 in [docs/CHANGELOG-archive-11-12.md](docs/CHANGELOG-archive-11-12.md),
 9.0.0 to 10.0.0 in [docs/CHANGELOG-archive-9-10.md](docs/CHANGELOG-archive-9-10.md),
 and 8.0.0 and earlier in [docs/CHANGELOG-archive.md](docs/CHANGELOG-archive.md).
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- **The TypeScript SDK rebuilds a `proof_ref` (#773).** A consumer in
-  TypeScript could read `qwed.proof_encoding` but not act on it: only the
-  server and the Python SDK had the canonical encoding.
-  - `canonicalJson(value)`, `canonicalJsonOfText(text)`,
-    `computeProofRef(value)` and `proofRefOfJsonText(text)`, with
-    `CanonicalJsonError` (a `reason`) and `PROOF_ENCODING`. Text is read by
-    the SDK's own reader, not `JSON.parse`, which keeps the last value of a
-    repeated key and rounds integers past 2^53.
-  - The Go SDK has the same: `CanonicalJSON`, `CanonicalJSONOfText`,
-    `ComputeProofRef`, `ProofRefOfJSONText` and
-    `ProofEncodingCanonicalJSON`, refusals wrapping `ErrCanonicalJSON`
-    (`ErrNotJSON`, `ErrNonFinite`, `ErrInexactInteger`, `ErrLoneSurrogate`,
-    `ErrDuplicateKey`, `ErrUnsupportedValue`). Its own reader too:
-    `encoding/json` keeps a repeated key's last value, replaces a lone
-    surrogate with U+FFFD and rounds integers past 2^53 in a `float64`.
-    A number of any length reads as its nearest double, rounded once:
-    `strconv.ParseFloat` caps an exponent at 10,000, so it read
-    `0.` + 99,999 zeros + `1e100000`, which is 1, as 0. A `float32` and a
-    nil `[]any` or `map[string]any` are refused: each would say two
-    things.
-  - The Rust SDK has the same: `canonical_json`, `canonical_json_of_text`,
-    `compute_proof_ref`, `proof_ref_of_json_text`,
-    `PROOF_ENCODING_CANONICAL_JSON` and `CanonicalJsonError` (with
-    `reason()`). Its own reader too: a `serde_json::Value` keeps a repeated
-    key's last value and reads an integer past `u64` as an `f64`. A
-    `Number` is read back from its own text, so a wide integer kept by
-    `serde_json`'s `arbitrary_precision` feature is refused, not rounded.
-    Rust's formatter can round a tie between two shortest forms up
-    (`1000000000000000.25` as `...0.3`); the even one is chosen, as RFC 8785
-    asks. Nesting is bounded at 128 arrays and objects, `serde_json`'s own
-    limit, as the reader recurses.
-  - Shared vectors, `sdk-fixtures/encoding/canonical-json.json`: 70 texts with their
-    canonical encodings, written by hand from the spec and RFC 8785 (the
-    RFC's own examples, numbers of 100,000 digits, a 768-digit midpoint
-    between two doubles, and a tie between two shortest forms among them),
-    and 29 texts to refuse. The server's
-    tests and the TypeScript, Go and Rust SDKs' read the same file.
-
-### Changed
-
-- **A key named twice in one object is refused by the canonical encoding
-  (#773).** `canonical_json_of_json_text` kept the last value, as
-  `json.loads` does, so the hash was of text that says something else. RFC
-  8785 reads I-JSON, which has no repeated keys. An engine's evidence text
-  with one (none writes it) is hashed as given, with no encoding named, as
-  for any text the encoding cannot hold. Every other `proof_ref` is
-  unchanged.
-
-## [16.0.0] - 2026-12-11
-
-A major release. It finishes #578: an audit record can be re-checked from the
-record itself. Each row stores the engine releases of the server that wrote
-it and the evidence its `proof_ref` hashes; every engine's `proof_ref` is in
-one canonical encoding, named in the token; a stored token is checked at its
-record's time; and a signed checkpoint of the chain head shows when the
-newest entries were removed. The major version is for one change: **the same
-evidence now gives a different `proof_ref` than in 15.0.1**, and
-`proof_ref` is a public field. [ADR-006](docs/adr/ADR-006-proof-ref-versioned-commitment.md)
-records what a `proof_ref` is from now on: a commitment to evidence under a
-named encoding, not a permanent identifier. SymPy and SQLGlot are capped
-below their next major, and `API_KEY_SECRET` is no longer required. The Go
-module path ends in `/v16`. Read "Upgrading to 16.0.0" below. No advisory is
-fixed in this release. The soundness eval has 207 known-answer claims, 0
-accepted wrongly.
-
-### Upgrading to 16.0.0
-
-- **`proof_ref` values change (#578).** An engine's `proof_ref` was SHA-256
-  of `json.dumps(evidence, sort_keys=True)` (and, on the natural-language
-  maths path, of a Python dict repr). It is now SHA-256 of the evidence in
-  the canonical encoding of spec v1.0 section 3.3 (no whitespace, keys
-  sorted by UTF-16 code units, non-ASCII kept, numbers as RFC 8785 writes
-  them), and the verdict's token says so: `qwed.proof_encoding` is
-  `"canonical-json-1"`. Almost every result with evidence gets a new value
-  for the same evidence. Unchanged: evidence given as a string (hashed as
-  given), evidence the canonical encoding cannot hold (hashed as before,
-  with no `proof_encoding` in the token), and the `proof_ref` and
-  `document_hash` of Verification Context documents (canonical since spec
-  v1.0).
-- **What a `proof_ref` is** ([ADR-006](docs/adr/ADR-006-proof-ref-versioned-commitment.md)).
-  A commitment to the evidence under the encoding its token names, immutable
-  for its record. It is not a version-independent identifier: a later
-  encoding or hash algorithm gives new values, under a new name, in a major
-  release.
-- **Records made before 16.0.0** are not rewritten and still verify:
-  - an audit row keeps its `proof_ref`, and its entry hash still verifies;
-  - a token keeps its `qwed.proof_hash`. With no `qwed.proof_encoding`, it
-    is read as the earlier encoding: `/verification-context/from-diagnostic`
-    re-runs the engine and compares in that encoding;
-  - the SDKs of 15.0.1 and earlier verify 16.0.0 tokens: the token format
-    is still 1.1, and they ignore the claim they do not know.
-- **If you keep `proof_ref`s as identifiers** (deduplication, a lookup key,
-  a join between systems): from 16.0.0 the same evidence has another value.
-  - Identify a verification by its record: the audit entry's id, or the
-    token's `jti`.
-  - Compare a `proof_ref` only with its own token's `qwed.proof_hash`, or
-    with a hash you compute from the evidence in the encoding the token
-    names. Do not compare values of different encodings.
-  - To link records of the same evidence across the change, recompute from
-    the evidence. Rows written from 16.0.0 store it (`proof_evidence`) when
-    it is at most 64,000 characters; for longer evidence the row records
-    only its length (`proof_evidence_chars`), so keep that evidence yourself
-    if you need to link it. Rows written before 16.0.0 store none, so their
-    old values cannot be mapped to new ones.
-- **Upgrade every process together.** Do not run 15.0.1 and 16.0.0 side by
-  side behind one load balancer or on one database:
-  - a 15.0.1 server cannot verify an audit row 16.0.0 wrote (its entry hash
-    covers `engine_versions` and `proof_evidence`, as with #484, #307 and
-    #528), so `verify-trail` reports it as failed;
-  - a 15.0.1 server given a 16.0.0 token at
-    `/verification-context/from-diagnostic` recomputes the `proof_ref` in
-    the earlier encoding, finds it differs, and answers `BLOCKED`
-    (fail-closed, never a looser match).
-- **Database:** the new nullable columns `VerificationLog.engine_versions`,
-  `proof_evidence` and `proof_evidence_chars` are added at startup; there is
-  no migration to run.
-- **Dependencies (#583):** `sympy>=1.13,<2` and `sqlglot>=28.0.0,<31`.
-  Installing 16.0.0 into an environment with a release outside these ranges
-  replaces it with one inside them. SymPy 1.12 is no longer allowed (it read a claimed `0.0` in a
-  matrix as an exact zero).
-- **`API_KEY_SECRET`** (#670) is ignored if set, and no longer required.
-- **New, optional:** `GET /audit/checkpoint` and `POST /audit/checkpoint/check`
-  (admins), the token type `qwed-checkpoint+jwt`, `at` on the Python, TypeScript,
-  Go and Rust SDKs' attestation checks, and the CLI commands
-  `qwed audit checkpoint` and `qwed audit check-checkpoint`. Nothing existing
-  needs them.
-- **Go:** import `github.com/QWED-AI/qwed-verification/sdk-go/v16`.
-- **Docker:** images are signed, as from 15.0.0; `SECURITY.md`, "Verifying
-  the server image", says how to check one.
-- **Not yet:** the TypeScript, Go and Rust SDKs cannot rebuild a canonical
-  `proof_ref` from evidence, or read a checkpoint (#773).
-
-### Removed
-
-- **`API_KEY_SECRET` is no longer required (#670).** `Settings` refused to
-  load without it, and nothing read it: API keys and agent tokens are keyed
-  with `QWED_API_KEY_LOOKUP_SECRET`, sessions with `QWED_JWT_SECRET_KEY` and
-  the audit chain with `QWED_AUDIT_SECRET_KEY`, each still required where it
-  is used. On a fresh install `qwed init` and `qwed doctor` import the
-  settings first, so both stopped before init could generate the server's
-  secrets. The variable is ignored if set, so an existing `.env`, Compose
-  file or Kubernetes secret keeps working; it is gone from the examples,
-  Compose, the Kubernetes secret example, the Dockerfile's notes, the README
-  and CI.
-
-- **The unused `passlib` dependency.** Nothing imports it: passwords are
-  hashed with `bcrypt` directly, and API keys with keyed HMAC-SHA256
-  (`hash_api_key`). Dependabot offered passlib 1.9.6, whose
-  PyPI project now points to a fork (`notypecheck/passlib`) that published
-  its first releases on that name in November 2026, after 1.7.4 in 2020. A
-  password-hashing package that QWED does not use should not take that
-  change into the server image.
-
-### Added
-
-- **A signed checkpoint of the audit chain head (#578).** The chain
-  detected an edited, reordered or removed entry between the ones that
-  remain, but not the removal of the newest ones: the shorter chain still
-  verified, and nothing in QWED kept its head anywhere else.
-  - `GET /audit/checkpoint` (admins) verifies the organisation's trail and
-    signs its newest chained entry (id and hash) and the number of chained
-    entries up to it, as a `qwed-checkpoint+jwt` token (format 1.0, ES256,
-    the attestation key). A trail with a failed entry, or with no chained
-    entry, gets none (409). Keep it outside the database.
-  - `POST /audit/checkpoint/check` (admins) says whether the trail still
-    holds one: the checkpoint verifies (now, or at `at`, its `issued_at`,
-    for a kept one), names this organisation, and the trail still has its
-    head entry, unchanged, and exactly its number of chained entries up to
-    it. Otherwise `reason` says which failed; `trail_verifies` says whether
-    every chained entry verifies now.
-  - `qwed audit checkpoint --server URL --output FILE` (an admin's token in
-    `--token` or `QWED_ACCESS_TOKEN`) saves one; it sends the token only over
-    https or to this machine, and does not overwrite an existing file.
-  - Offline: the Python SDK's `verify_checkpoint` and `checkpoint_holds`
-    (against the rows of `/audit/export`), and `qwed audit check-checkpoint
-    CHECKPOINT --export CSV (--jwks-file | --server)`. One export holds at
-    most 1,000 rows, so a longer trail is checked on the server or with
-    joined exports. The TypeScript, Go and Rust SDKs do not read checkpoints.
-
-- **A token kept with a record can be checked after it has expired
-  (#578).** Attestations live for 24 hours by default and 30 days at most,
-  and every check refused an expired one, so a token stored with an audit
-  row stopped verifying long before the row was read, even with the key
-  that signed it.
-  - The server's `verify_attestation`, the Python SDK's `verify_attestation`
-    and `verify_document_attestation` (and the clients' methods), the
-    TypeScript SDK's `verifyAttestation`, the Go SDK's `VerifyAttestation`
-    and the Rust SDK's `verify_attestation` take a time to check the token
-    at: `at` (Unix seconds, or a timezone-aware `datetime` or a `Date`),
-    `AttestationOptions.At`, `AttestationOptions::at`, each kept as precise
-    as given. `qwed context validate` and `resolve` take `--at` (Unix
-    seconds, a fraction allowed, or an ISO 8601 time with its offset), and
-    so do `/verification-context/validate` and `/resolve` (`at` in the body,
-    a number) and the Python clients' `validate_verification_context` and
-    `resolve_verification_context`, which check it locally and send it.
-  - At that time the token must have been issued (`iat`), valid (`nbf`,
-    where it has one) and not yet expired (`exp`), each widened by the
-    leeway; and the time cannot be later than now, whatever the leeway. The
-    signature, key, issuer, format and what the token binds are checked as
-    without it. Check a stored token at its row's time, which the audit
-    chain covers, never at a time the token or its holder gives.
-  - Changed for callers that do not pass a time either: a leeway that is
-    not a finite, non-negative number of seconds a float can hold is
-    refused by the Python and TypeScript SDKs (a NaN leeway made every time
-    check pass), a negative one by the Go SDK, and a `now` that is not a
-    finite number by the TypeScript SDK.
-  - The key that signed it must still be in the JWKS given: run the server
-    with a configured signing key (`QWED_SIGNING_KEY`, the same on every
-    replica), since an ephemeral one is replaced on every restart, and save
-    its JWKS before rotating it. The four SDK READMEs say so.
-  - The Python SDK compares these times exactly (as fractions), so no
-    rounding moves a time across a bound and no number too large for a
-    float raises; `--at` keeps up to nine decimal places as written.
-
-- **An audit row stores what its `proof_ref` is the hash of (#578).** A row
-  stored the result, with its `proof_ref`, but not the evidence the
-  `proof_ref` is the SHA-256 of, so the `proof_ref` could not be rebuilt
-  from the row; every string in the result was cut to 1,000 characters; and
-  `/verify/code` stored the first 200 characters of the code as the row's
-  query, though the `proof_ref` and the token bind all of it.
-  - Every VERIFIED result carries the text its `proof_ref` hashes (the
-    evidence in the encoding the token names, or the earlier one). The new
-    nullable `VerificationLog.proof_evidence` stores it up to 64,000
-    characters (`MAX_STORED_PROOF_EVIDENCE_CHARS`, the row's own bound, #339),
-    and `proof_evidence_chars` its length either way, so a longer one is
-    recorded as not stored, not missing. A row without a `proof_ref` has
-    neither. Every route, the agent route and batch items store it; the
-    natural-language routes take it from the control plane only if its
-    SHA-256 is the `proof_ref`.
-  - Both are covered by the entry hash. Rows hashed before still verify
-    while both are null; setting either on such a row, or changing or
-    clearing either on a newer one, fails verification. As before, an older
-    release cannot verify a row hashed this way: upgrade every process
-    together.
-  - `/audit/logs/{log_id}` and both CSV exports return both. An existing
-    database gets the columns at startup.
-  - `/verify/code` stores the whole code as the row's query, as every other
-    route stores its statement. The audit log, and its exports, now hold the
-    whole code (and the evidence holds it too, up to the bound), where they
-    held its first 200 characters: treat them as being as sensitive as the
-    code sent to `/verify/code`.
-  - Strings in the stored result are kept whole while the row fits its
-    64,000 characters, and cut to 1,000 only when it does not, so the row
-    keeps its structure (status, `proof_ref`) rather than becoming a
-    preview.
-
-- **Each audit row records the engine releases installed in the server
-  that wrote it (#578).** A row carried QWED's own version
-  (`verifier_version`, #484) and nothing about SymPy, SQLGlot or z3-solver,
-  though within the ranges #583 allows one QWED version can run different
-  releases of them, and they decide verdicts. The value is the process's
-  inventory, the same on every row whether or not the route ran a given
-  engine. It does not say which engine ran; nor does the row's `domain`,
-  which is the label the writer passed (the route's verification type, or
-  the audit seed's sample label), stored as given.
-  - The new nullable `VerificationLog.engine_versions` holds the Python,
-    SymPy, SQLGlot and z3-solver releases of the process that wrote the row
-    (`core/engine_versions.py`), as canonical JSON text (sorted keys, no
-    whitespace), with the distribution names `requirements-server.txt` and
-    the eval report use; an engine that is not installed is null. Every
-    writer gets it, in or outside a request.
-  - The entry hash covers that text. Rows hashed before it was covered still
-    verify while it is null; setting it on such a row, or changing or
-    clearing it on a newer row, fails verification. As with #484, #307 and
-    #528, an older release cannot verify a row hashed this way: upgrade
-    every process together.
-  - `/audit/logs` and `/audit/logs/{log_id}` return it as stored text, as
-    they return `verification_result`, and both CSV exports have an
-    `Engine Versions` column. It is null (an empty cell) on older rows.
-  - An existing database gets the column at startup (`add_missing_columns`).
-    Each column is now added in a transaction of its own: two workers
-    starting together against a database that lacks a column could both
-    try to add it, and the second `ALTER` stopped that worker's startup. A
-    failed `ALTER` is not an error when the column is there after it; any
-    other failure still stops startup.
+- **SQL: the `proof_ref` of a `UNION` with `ORDER BY` and `LIMIT` is the same
+  in every process (#863).** For a set operation (`UNION`, `INTERSECT`,
+  `EXCEPT`) followed by two or more of `ORDER BY`, `LIMIT` and `OFFSET`, it
+  followed the order of a Python set inside sqlglot, which differs from one
+  process to the next. `/verification-context/from-diagnostic` could then
+  refuse a genuine verdict after a restart or on another worker. The order is
+  fixed now, also in a CTE or a subquery. With sqlglot 30 this covers the
+  clauses it moves in Hive, Spark, T-SQL and ClickHouse too. No verdict
+  changes. No other query's `proof_ref` changes, except where the last part of
+  a set operation is `VALUES`, a `FROM` without a `SELECT`, or an `INTERSECT`,
+  and these clauses are not written in the order above.
+  - **Upgrading:** a stored `proof_ref` of such a query may not be the one it
+    has now, as it may not have been in another process before.
+- **`ConfigGuard` and `MCPPoisonGuard` do not pass a value they have not read
+  (#664).** `ConfigGuard.verify_config_safety` and `QWEDLocal.verify_config`
+  answered `verified: True` for a secret in a mapping's key, a tuple, a set,
+  bytes or a mapping that is not a `dict`, and for any other object.
+  `MCPPoisonGuard` did so for text in bytes, in a mapping that is not a `dict`
+  and in other objects, and for a server's `tools` when they were not a list.
+  Both read all of these containers now, and bytes as text. A value of any
+  other type, such as a dataclass or a generator, is not read and not
+  verified, nor are bytes that are not UTF-8, or UTF-16 or UTF-32 with a byte
+  order mark. `ConfigGuard` then lists where it is under a new field, `unread`,
+  with the risk `NOT_READ_IN_FULL` if it found no secret in the rest, and
+  `QWEDLocal.verify_config` gives the value `NOT_READ`. A report no longer
+  repeats a secret that is a key. The Action's secret scan and `scan_string`
+  read text, so they were not affected.
+  - **Upgrading:** pass an object as a dict (`dataclasses.asdict`,
+    `model_dump()`), and leave binary data out. A key of 40 or more letters,
+    digits, `/`, `+` or `=` in a row is now reported as a possible AWS secret
+    key, as a value is, unless it is public by its shape (such as a digest
+    after `sha256:`).
+- **`QWEDLocal` runs a model's maths and logic under a time limit (#716).**
+  `verify_math` evaluated the model's SymPy expression in the caller's process
+  and `verify_logic` ran Z3 on its formula, both with no limit, so a costly
+  expression kept the call running, and with it the caller's other threads.
+  SymPy now runs in the maths worker process that the API server uses, which
+  is stopped at the limit, and Z3 has a timeout. The new setting
+  `engine_timeout` is the number of seconds (default 10) that SymPy or Z3 may
+  work. It is not a deadline for the whole check: the model's calls, starting
+  a maths worker, waiting for a busy one (at most as long again) and reading a
+  formula before Z3 gets it come on top. A run that does not finish is not
+  decided: the value is `UNKNOWN`, `evidence["consistent"]` is `None`, and for
+  maths `evidence["reason"]` says why. Other answers do not change, and
+  neither method reports `verified`, as before. When a maths expression is
+  refused or fails, `error` no longer has the text of the exception, except
+  what Python says about its syntax.
+  - **Upgrading:** the first `verify_math` in a program starts a worker, which
+    takes a second or two, and the program keeps up to two of them until it
+    ends. `QWED_MATH_WORKERS` and, on Linux, `QWED_MATH_WORKER_MEMORY_MB` set
+    their number and their memory. A daemonic `multiprocessing` process cannot
+    start one, so the value is `UNKNOWN` there. A program frozen with
+    PyInstaller must call `multiprocessing.freeze_support()` first.
+- **`SchemaVerifier` reads numbers, equality and formats as JSON Schema does
+  (#538).** It used Python's own rules, which refused valid data and called
+  some data valid that is not.
+  - `multipleOf` is exact, on the decimal a float is written with: 0.3 is a
+    multiple of 0.1. (Data is parsed before it gets here, so a text with more
+    digits than a float holds, such as 0.30000000000000001, is 0.3.) A large
+    integer is no longer rounded to a float first: 100000000000000001 was
+    taken as a multiple of 10.0. `minimum`, `maximum` and the exclusive bounds
+    compare a large integer and a float the same way.
+  - A number with no fractional part is an `integer`, so 1.0 is one.
+  - `enum`, `const` and `uniqueItems` tell `true` from 1 and `false` from 0,
+    also inside lists and objects. `uniqueItems` finds `[0]` and `[0.0]` equal.
+  - Data and schema are copied once, and the checks and the evidence read
+    that copy: a change made meanwhile is in neither. A tuple is an array, and
+    a set is one sorted by the `repr` of its items, so `{2, 10}` is `[10, 2]`:
+    `type: array` refused both, and `maxItems` and `uniqueItems` did not look
+    at them. An array whose items could not be compared got a
+    `uniqueness_validation_error`, which made `not: {uniqueItems: true}` valid.
+    It is `BLOCKED` now, or compared if it holds sets. A subclass of a Python
+    type is read as that type.
+  - The formats `date` and `date-time` check the calendar, the time and the
+    zone (RFC 3339), and `ipv4` the range of each part. `email`, `uuid` and
+    `ipv4` no longer take a last newline, nor `ipv4` digits of other scripts,
+    and `uri` is read by RFC 3986, for `http` and `https`: it needs a host,
+    and a space, a `[` that opens no IP address as the host, or a `%` that
+    starts no `%20` or the like is not taken.
+    A format is still advisory: a wrong one is a `WARNING`, and the data stays
+    valid. As before, a warning is not reported from a branch of `anyOf` or
+    `oneOf` that the data matches.
+  - **Upgrading:** data with 1.0 where the schema says `integer` is valid now,
+    and so is no longer a match for `not: {type: integer}`. Data with 1 where
+    `enum` or `const` says `true` (or 0 for `false`, and the reverse) is not
+    valid now. Text that is not a real date or date-time, or that has no zone,
+    gets a `format_violation` warning. The `proof_ref` changes where one of
+    these rules now reads the data or a branch of the schema differently.
+- **`url_guard` refuses an internal IPv4 address inside an IPv6 one, or with a
+  dot at the end (#536).** `validate_fetch_url` knew only the `::ffff:a.b.c.d`
+  form, so `http://[64:ff9b::a9fe:a9fe]/` (cloud metadata) and
+  `http://127.0.0.1./` passed. It now judges the IPv4 address in an
+  IPv4-compatible, IPv4-translated, NAT64 (`64:ff9b::/96`), 6to4, Teredo or
+  ISATAP address too, and refuses `64:ff9b:1::/48`, the NAT64 range for local
+  use. Metadata addresses in these forms are refused with `allow_local=True`
+  as well. It checks the Slack webhook and the URL of `qwed provider import`,
+  which the operator sets; no API route reaches it. `0x` without digits is
+  read as 0, as a WHATWG URL parser reads it (`127.0x.0x.1`).
+  - **Upgrading:** a `SLACK_WEBHOOK_URL` that is refused now is ignored, with a
+    warning in the log when the server starts, and no Slack alerts are sent.
+- **The Slack alert for expiring API keys names all of them (#870).** When the
+  server started, it sent an alert for the first expiring key of an
+  organisation and dropped the others as repeats. It now sends one alert for
+  each organisation, with its expiring keys in the order they expire (the first
+  25, and how many more). An alert that no channel delivered was logged and
+  recorded as sent, so a second try within 15 minutes was dropped; it is
+  neither now, and `AlertManager.send_alert` returns whether it was delivered.
+  Two alerts with one title and different messages are both sent.
+- **A failed Slack alert no longer writes the webhook's URL to the log (#870).**
+  The URL is a secret: who has it can post to the channel. The log now has the
+  kind of error and the HTTP status.
+  - **Upgrading:** if an alert has failed before, look for `Failed to send Slack
+    alert` in your logs, and replace the webhook if others can read them.
 
 ### Changed
 
-- **Every engine's `proof_ref` is in one canonical encoding, and the token
-  names it (#578).** A `proof_ref` was SHA-256 of
-  `json.dumps(evidence, sort_keys=True)`, whose separators, ASCII escaping
-  and float spelling are Python's, and the natural-language maths path
-  hashed `str(evidence)`, a Python dict repr. A checker in Go, Rust or
-  TypeScript could not rebuild either without copying Python.
-  - A dict of evidence is now hashed in the canonical encoding Verification
-    Context documents already use (spec v1.0 section 3.3: no whitespace,
-    keys sorted by UTF-16 code units, non-ASCII kept, numbers as RFC 8785
-    writes them), `verification_context.canonical_json`. This covers maths,
-    natural-language maths (no longer its repr), logic, code, SQL, schema
-    and UCP, image, fact, the batch aggregate and the compliance export.
-  - The verdict's token signs how: `qwed.proof_encoding` is
-    `"canonical-json-1"`. It is an added claim of token format 1.1; a
-    verifier that does not know it ignores it, and `qwed.proof_hash` is
-    still the answer's `proof_ref`. The Rust (`QwedClaims`), Go
-    (`QWEDClaims`) and TypeScript SDKs' verified claims have an optional
-    `proof_encoding`, empty where the token names none; the four SDK
-    READMEs say how a `proof_ref` is computed.
-  - Evidence the encoding cannot hold (a non-finite number, an integer no
-    IEEE-754 double holds exactly, a lone surrogate) keeps the earlier
-    `json.dumps` hash, and its token names no encoding. No verdict changes:
-    what was refused before is refused, what was VERIFIED stays VERIFIED.
-    Evidence nested too deeply to encode is refused (schema and UCP verdicts
-    are then BLOCKED, as for evidence they cannot normalize), never hashed
-    the earlier way: how much stack is left depends on the caller.
-  - `/verify/natural_language`, its agent route and its batch items name
-    the encoding too: the control plane passes it beside the diagnostic
-    dict, and the route takes only `canonical-json-1` from it.
-  - **Values change.** The same request gives another `proof_ref` than
-    before, and so does a compliance export regenerated for the same
-    period. A stored `proof_ref` from an earlier release is SHA-256 of
-    `json.dumps(evidence, sort_keys=True)` (of `str(evidence)` for
-    natural-language maths). The SDK contract fixtures carry the new values,
-    and a test now pins the maths and code ones.
-  - Re-verification (`/verification-context/from-diagnostic`, #733) checks
-    a token that names the encoding against the fresh result's canonical
-    `proof_ref`, and one that names none (issued before this change, valid
-    for up to 30 days) against the `proof_ref` the earlier encoding gives.
-    A token that names any other value reproduces nothing. Mixing them
-    (a canonical `proof_ref` under a token that names none, or the reverse)
-    does not reproduce either.
-  - Unchanged: a `proof_data` string is still hashed as given and names no
-    encoding, so the agent-state guard's `proof_ref` is still the hash of
-    the bytes it commits, and `LogicVerifier`'s library results still hash
-    their assertion list.
+- **SQL checks walk the query fewer times.** The checks added in 19.0.0 do
+  about half the work they did there. Their answers do not change.
 
-- **SymPy and SQLGlot are bounded, and CI tests the releases the image runs
-  (#583).** Both decide verdicts, and `pyproject.toml` let an install take
-  any release from a floor upward, so two installs of the same QWED version
-  could decide the same input differently, and CI, which installed from it,
-  tested whatever was newest: sqlglot 30.39.0 failed every pull request the
-  day it came out (#761).
-  - `pyproject.toml` caps each below its next major: `sympy>=1.13,<2` and
-    `sqlglot>=28.0.0,<31`.
-  - CI's test jobs, CircleCI and the benchmarks install the releases
-    `requirements-server.txt`, the server image's lock, pins (now sympy
-    1.14.0 and sqlglot 30.35.0), read by `scripts/engine_versions.py`. A new
-    release reaches CI and the image through its own Dependabot pull
-    request; each engine is offered alone.
-  - A new job, "Tests on the lowest SymPy and SQLGlot pyproject.toml
-    allows", installs the floors and runs the evals and the suite.
-  - The release's soundness eval (`eval.yml`) installs the commit with the
-    releases its own lock pins, and its report (`eval-results.json`) names
-    the installed SymPy, SQLGlot and z3-solver under `engines`.
-  - **Behaviour change:** SymPy's floor is 1.13, not 1.12. SymPy 1.12 reads
-    a claimed `0.0` in a matrix as the integer 0, so
-    `verify_matrix_operation` decided such a claim as an exact zero: `DISPROVEN`
-    for a non-zero result, where 1.13 and later give `INCONCLUSIVE`.
+## [19.0.0] - 2026-12-25
 
-## [15.0.1] - 2026-12-09
+A major release. It fixes one advisory found in the project's own review:
+`SQLVerifier` admitted queries that read a protected column through a join,
+or in a form that looks like something else. By default the TypeScript, Go and
+Rust SDKs no longer send the API key over plain http to another machine
+(#829, #828, #830). The Python SDK got that check in 18.0.0, but only for the
+URL a client was made with; now that URL cannot be changed. The Python SDK
+and the CLI no longer send requests for this machine to a proxy (#852). The
+TypeScript SDK still does where Node is told to use one: see "Upgrading to
+19.0.0" (#856). The major version is for calls that worked and now fail or
+read differently: a remote `http://` base URL in those three SDKs, a
+`NATURAL JOIN` checked without a schema, the `verdict` of a completed GitHub
+Action scan with findings, and three uses of the Python SDK. The Go module
+path ends in `/v19`. Of the server's verification engines, only the SQL
+engine's answers change. Read "Upgrading to 19.0.0" below.
 
-A patch release. It fixes one advisory found in the project's own review:
-one authenticated `/verify/sql` request could hold the server for minutes
-or hours, because `SQLVerifier` took time more than linear in the query in
-several places and a lot of time in its length everywhere. A query longer
-than 20,000 characters, or whose syntax tree has more than 5,000 nodes, is
-now `BLOCKED` unread. BigQuery's `IEEE_DIVIDE`, which sqlglot 30.39.0
-parses into a kind of its own, is admitted. Read "Upgrading to 15.0.1"
-below. No other verdict on a query that is read changes, and no `proof_ref`
-changes. The soundness eval has 207 known-answer claims, 0 accepted wrongly.
+### Upgrading to 19.0.0
+
+- **SQL (GHSA-p7q5-qh55-p85x, #652, #650):**
+  - a `NATURAL JOIN` of two tables is refused without a schema
+    (`unknown_join_columns`): write it with `ON` or `USING`, or pass
+    `schema_ddl`. With one it is refused only when it compares a protected
+    column, or may;
+  - a bound parameter named like a protected column is refused inside an
+    array index (`arr[:password]`, DuckDB's `arr[$password]`), because it is
+    written like a slice that ends at that column: give it another name;
+  - a source called like a protected column (`FROM u.password` in a BigQuery
+    or Redshift subquery) and a statement other than a query in a CTE or
+    subquery are refused;
+  - `SELECT count(*)` on a table with a protected column is admitted now.
+- **GitHub Action (#841):** a workflow that reads `verdict` must change. A
+  completed scan with findings is `VERIFIED` with admission `DENY`, not
+  `UNVERIFIABLE`. Use `admission == 'ADMIT'` or `verified == 'true'`.
+- **TypeScript, Go and Rust SDKs over plain http (#829, #828, #830):** a
+  client of a remote server at `http://` fails. Move to `https://`. The
+  opt-ins `allowInsecureHttp: true`, `WithAllowInsecureHTTP()` and
+  `.with_allow_insecure_http()` send the API key and every query in clear
+  text, so use them only where the network to the server is trusted, and give
+  the client the server's attestation keys pinned. A server that answers with
+  a redirect is an error now: set the base URL to the server itself.
+- **Python and Rust SDKs and the CLI behind a proxy (#852, #830):** a request
+  for `http://` on this machine goes straight there, not to the proxy.
+  **Whatever listens on that port of this machine now gets the request and
+  the API key**, so check that it is your QWED server
+  (`http://localhost:8000` is the Python SDK's default). If the server was
+  reached only through the proxy, give its own URL, over https.
+- **TypeScript SDK where Node uses `HTTP_PROXY` (#856, not fixed yet):** with
+  `NODE_USE_ENV_PROXY=1` or `--use-env-proxy`, a request for `http://` on this
+  machine still goes to that proxy, API key and query in clear text. Set
+  `NO_PROXY=localhost,127.0.0.1`, and add the address you use if it is another.
+  The [threat model](docs/THREAT_MODEL.md#62-clients-sdks-integrations-github-action)
+  says how each SDK protects the key and queries in transit.
+- **Python SDK, `base_url` and `issuer` (#852, #840):** setting
+  `client.base_url` raises `AttributeError`: make another client. `issuer=None`
+  now means the default issuer (`did:qwed:node:local`), and a list of issuers
+  is refused: verify with one issuer and its keys at a time.
+- **Python SDK, `ExfiltrationGuard`:** it, and the agent routes of the API
+  that use it, refuse some JSON Web Tokens they let through before.
+- **Rust:** a `match` on `Error` that names every variant needs an arm for
+  `InsecureTransport`.
+- **Nothing else to do on the server:** there is no database change, no token
+  format change and no new setting. Tokens issued by 18.0.1 still verify.
+- **From 18.0.0 or earlier:** read "Upgrading to 18.0.1" and "Upgrading to
+  18.0.0", below, too, and for older versions the archives linked above.
+- **Go:** the module path ends in `/v19`: change your imports and run
+  `go get github.com/QWED-AI/qwed-verification/sdk-go/v19@v19.0.0`.
+- **GitHub Action:** pin `QWED-AI/qwed-verification@v19.0.0`.
 
 ### Security fixes (advisories)
 
 One advisory, found in the project's own review. It is published on the
-repository Security tab once 15.0.1 is on PyPI, so its link opens from
-then. It affects versions 7.2.3 to 15.0.0; upgrading is recommended.
+repository Security tab once 19.0.0 is on PyPI, so its link opens from then.
+It affects versions up to 18.0.1; upgrading is recommended.
 
-- **One `/verify/sql` request can no longer hold the server for minutes or
-  hours
-  ([GHSA-9973-rqj8-466h](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-9973-rqj8-466h),
-  medium).** `/verify/sql` runs the verifier on the event loop, so one
-  authenticated request stopped every route; `/verify/batch`,
-  `/verify/code` with SQL, `/verification-context/from-diagnostic` and
-  `SQLGuard` each held a thread.
-  - **Executable comments.** MySQL executable comments (`/*!`, `/*!NNNNN`,
-    `/*M!`) were found with a pattern whose lazy body, at an opener with no
-    `*/` after it, read to the end of the query, and again at each later
-    opener: 80,000 characters took 23 seconds. They are found by a scan
-    that stops at the first opener with no `*/` after it
-    (`qwed_new.core.sql_executable_comments`). What is expanded is
-    unchanged.
-  - **Stars.** With a schema, the check of `*` against sensitive columns
-    read every table of the SELECT again for each `*`: `SELECT *, *, ...`
-    of 12,000 characters took 18 seconds. Each SELECT's tables are worked
-    out once; what is found is unchanged.
-  - **CTE names.** The table check walked up from each table to see whether
-    a CTE of its name was in scope, also where no CTE has that name. A name
-    no CTE has is no longer looked up.
-  - **A bound on the work.** sqlglot's column qualification, which the
-    schema check runs, is itself more than linear in the syntax tree, and
-    every step costs time in the query's length: a 1 MB list of values took
-    47 seconds. A query longer than 20,000 characters, or whose syntax tree
-    has more than 5,000 nodes, is now `BLOCKED` unread
-    (`sql_verifier.query_too_large`); `SQLGuard` refuses one longer than
-    20,000 characters (`QUERY_TOO_LARGE`). The largest query read took at
-    most 1.5 seconds on a laptop with sqlglot 30, and 6 with sqlglot 28.0.0,
-    the oldest `pyproject.toml` allows. The bounds are not part of a
-    verdict's proof, so a `proof_ref` of 15.0.0 is unchanged.
-  - Regression tests: `tests/test_ghsa_9973_sql_executable_comment_linear.py`
-    and `tests/test_ghsa_9973_sql_work_bounds.py`.
-
-### Upgrading to 15.0.1
-
-- **A SQL query past the size bounds** is `BLOCKED` and not admitted, where
-  it was analysed: longer than 20,000 characters as sent, before executable
-  comments are expanded, or whose parsed tree, after they are expanded, has
-  more than 5,000 nodes (about 15 KB of SQL). The constraint is
-  `sql_verifier.query_too_large`; `SQLGuard` answers `QUERY_TOO_LARGE`. To
-  change the bounds: `SQLVerifier(max_query_chars=..., max_ast_nodes=...)`
-  and `SQLGuard(max_query_chars=...)`. A larger bound costs time on every
-  query that large.
-- **BigQuery's `IEEE_DIVIDE`** is admitted, where it was refused (below).
-- Nothing else changes: the same verdicts and `proof_ref`s for every other
-  query that is read. The SDK clients (Python, TypeScript, Go, Rust) have no
-  API changes; `SQLVerifier` and `SQLGuard` take the new bounds as optional
-  arguments. The Go module path stays `/v15`.
-
-### Fixed
-
-- **SQL with sqlglot 30.39.0.** That release parses BigQuery's
-  `IEEE_DIVIDE` into a function kind of its own (`ieeedivide`), which the
-  catalogue had not sorted, so a call to it was refused and the catalogue
-  test failed wherever it is installed, CI and CircleCI among them.
-  `IEEE_DIVIDE(x, y)` divides `x` by `y`, giving an infinity or NaN where
-  `SAFE_DIVIDE` gives NULL: it computes only from its arguments. It joins
-  `TYPED_FUNCTIONS` and, for older sqlglot that reads it by name,
-  `KNOWN_VALUE_FUNCTIONS`, both tied to BigQuery; in any other dialect a
-  bare call runs whatever routine the database holds under that name, so it
-  is refused there. On 30.39.0 a call with other than two arguments is
-  refused; older sqlglot reads it by name and admits it in BigQuery, as for
-  `ST_GEOGPOINT`. The database refuses such a call.
-
-## [15.0.0] - 2026-12-08
-
-A major release. It finishes the review of where QWED depends on
-cryptography (#741). An SDK client can pin the server's keys, and no longer
-fetches them over plain http from another machine, so a client of a remote
-server over `http://` must pin them to verify an attestation. A verdict's
-token says which QWED version decided it, which deployment issued it and for
-which organisation, and the SDKs can ask for each. Each token format names
-its one algorithm, and a format a release does not know is refused. The
-server image is signed. The Go module path ends in `/v15`. Read "Upgrading
-to 15.0.0" below. No advisory is fixed in this release. The soundness eval
-has 207 known-answer claims, 0 accepted wrongly.
-
-### Upgrading to 15.0.0
-
-- **An SDK client of a server over `http://` on another machine** (#735)
-  can no longer verify an attestation or a signed document: the key fetch
-  is refused before any request (`InsecureKeyFetchError` in Python,
-  `QWED-ATTEST-002` in TypeScript, `ErrInsecureKeyFetch` in Go,
-  `KeysUnavailable` in Rust). Use `https://`, or save the server's keys
-  out of band and pin them (`jwks`, `WithJWKS`, `with_jwks`). No option
-  turns the refusal off. `http://` to `localhost` or a loopback address,
-  the default, is fetched as before. Its other requests are unchanged.
-  - `qwed context validate` and `resolve` refuse `--server` over plain
-    http to another machine; use https or `--jwks-file`.
-  - In production, pin the keys over https too: without them the keys are
-    only as good as the connection. The SDK README says how.
-- **Tokens** (#734, #736). A verdict's token is format 1.1. A released SDK
-  (14.0.0 or earlier) accepts it. A token whose `qwed.version` this release
-  does not know is refused by the server and the SDKs; the server has never
-  issued one.
-- **`/verification-context/from-diagnostic`** refuses a token issued for
-  another organisation than the caller's
-  (`verification_context.attested_for_another_audience`). Tokens of 14.0.0
-  and earlier name no organisation, and are restated as before.
-- **`QWED_ISSUER_DID`** is optional; the default is the issuer of earlier
-  releases. A value that is not a DID stops the server at startup.
-- **Docker:** images from 15.0.0 are signed. `SECURITY.md`, "Verifying
-  the server image", says how to check one and pin its digest.
-- **Go:** import `github.com/QWED-AI/qwed-verification/sdk-go/v15`.
-- **The `qwed/` directory** is removed (#740). It was in no package, so no
-  installation had it.
+- **SQL: a protected column read by a join is refused
+  ([GHSA-p7q5-qh55-p85x](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-p7q5-qh55-p85x),
+  medium).** `SQLVerifier` looked for protected columns only where a query
+  names one as a column, so `JOIN g USING (password)` and `NATURAL JOIN` on a
+  shared `password` were admitted, with a schema and without one. Such a
+  query tells its reader whether a guessed value is right, and for a value
+  that can be listed, such as a salary, the value itself. Both are refused
+  now. For a `NATURAL JOIN` the shared columns are worked out from the schema
+  and the select lists; without a schema nothing says which columns it
+  compares, so one of two tables is refused.
+  - **Also refused:** `(u).password`; a field of a protected column
+    (`password.hash`); an array path (`FROM u.password` in a subquery,
+    BigQuery and Redshift); the end of a slice (`arr[:password]`); and the
+    unit of a date function (`date_trunc(password, at)`).
+  - **Still admitted without a schema:** reads that name no protected column,
+    such as `SELECT *` or `SELECT x.c FROM users AS x(a, b, c)`. With a schema
+    both are refused. A key inside a JSON value, such as
+    `data->>'password'`, is not a column and is admitted either way.
+  - Regression tests: `tests/test_ghsa_p7q5_join_columns.py`.
 
 ### Security
 
-- **An SDK client can pin the server's keys, and does not fetch them in the
-  clear (#735).** Every client verified an attestation with keys it fetched
-  from the same server, over the same connection, that returned the answer.
-  Against someone who controls that connection the check added nothing:
-  they replace the answer, sign it with their own key, and serve that key.
-  - **Pinned keys.** `jwks` (Python, TypeScript), `WithJWKS` (Go) and
-    `with_jwks` (Rust) give a client the keys. It then never fetches any,
-    and a token no pinned key verifies is refused. The keys a client
-    shows (`get_jwks`) are a copy. The SDK README says how to save the
-    keys out of band.
-  - **No keys over plain http from another machine.** Such a fetch is
-    refused before any request (`InsecureKeyFetchError` in Python,
-    `QWED-ATTEST-002` in TypeScript, `ErrInsecureKeyFetch` in Go,
-    `KeysUnavailable` in Rust). `https://`, and `http://` on this machine
-    (`localhost` or a loopback address), are fetched as before; the
-    default base URL is one of those. No option turns the refusal off: a
-    client of a server it reaches over plain http pins the server's keys.
-  - **No redirects when fetching keys.** A server a client may ask could
-    answer with a redirect to plain http on another machine. No SDK
-    follows one.
-  - `qwed context validate` and `resolve` refuse `--server` over plain
-    http to another machine (`attestation_keys_insecure`); use https or
-    `--jwks-file`.
-  - **Behaviour change:** a client whose base URL is `http://` to another
-    host can no longer verify an attestation or a signed document without
-    pinned keys. Its other requests are unchanged.
-
-- **The server image is signed, and the last unpinned installs of a release
-  are pinned (#739).**
-  - **The image.** `qwedai/qwed-verification` was pushed with a stored
-    token and nothing a user could check, so whoever held that token could
-    put another image behind a tag. Each pushed digest is now signed with
-    keyless cosign: the certificate names the workflow and the ref that
-    built it. The SBOM and the build provenance are attached to the image
-    as signed attestations. `SECURITY.md` says how to verify them: with
-    the exact identity of the version's tag, so an older signed image
-    behind a newer tag does not verify, and the `release` trigger. A
-    manual run on a tag, which the eval gate does not cover, signs
-    nothing. Images of 14.0.0 and earlier are not signed.
-  - **`pip` and `wheel` in the images** were upgraded to whatever was
-    newest at build time. They are installed by version and hash
-    (`requirements-image-tools.txt`), like every other install there.
-  - **`build` and `twine`** in the PyPI build were installed unpinned, and
-    `pip` upgraded. They, the build backend and everything they install
-    are pinned by hash (`requirements-release-tools.txt`), and the package
-    is built without an isolated environment, which downloaded its own
-    backend. `pip` is the runner's.
-  - **`crosshair-tool`** in the sandbox image was pinned by version alone;
-    it and everything it installs are pinned by hash.
-  - **`go mod verify || true`** could not fail. It can.
-
-### Added
-
-- **A verdict's attestation says which QWED version decided it, and which
-  deployment issued it (#734).** A token said "a QWED server reached this
-  verdict", and no more: one issued before a verifier fix was as good as
-  one issued after it until it expired (up to 30 days), and every
-  deployment named the same issuer.
-  - **`qwed.verifier_version`.** A verdict's token is now format 1.1,
-    which signs the QWED version that decided the result, written as
-    `X.Y.Z`. A 1.1 token without a well-formed version is refused by the
-    server and the SDKs; the server does not sign a version it cannot
-    write so, and the result is then `BLOCKED`. Format 1.0 tokens, which
-    sign no version, are still accepted until they expire.
-  - **A minimum, in the four SDKs.** `min_verifier_version` (Python),
-    `minVerifierVersion` (TypeScript), `MinVerifierVersion` (Go) and
-    `min_verifier_version` (Rust) refuse a token decided by an older
-    version. Versions are compared as numbers. A token that signs no
-    version is refused where a minimum is asked, and so is every token
-    where the minimum is not a version.
-  - **`QWED_ISSUER_DID`.** The issuer a deployment's tokens name; the
-    default is `did:qwed:node:local` as before. A value that is not a DID
-    stops the server at startup. A consumer says which deployment it
-    expects: `QWEDClient(..., issuer=...)` and `QWEDAsyncClient`, for every
-    check of a token or a signed document, and `--issuer` on
-    `qwed context validate` and `resolve`. The TypeScript, Go and Rust
-    SDKs already take an issuer when they verify.
-  - **`qwed.audience`.** A verdict's token names the organisation whose
-    request the server answered, as `org:` and its number. Every route and
-    every batch item signs it; an organisation that cannot be named gets
-    no token, and so a `BLOCKED` result.
-    - The four SDKs take an audience (`audience`, `Audience` in Go) and
-      refuse a token issued for another organisation, or one that names
-      none. The two are compared as written.
-    - `/verification-context/from-diagnostic` refuses to restate a token
-      that names another organisation than the caller's
-      (`verification_context.attested_for_another_audience`), before any
-      engine runs. A token that names no audience is restated as before.
-    - The claim is under `qwed`, not the registered `aud`: PyJWT refuses a
-      token with an `aud` it was not asked to check, so every released
-      Python SDK would have refused the new tokens.
-  - A released SDK (14.0.0 or earlier) accepts the new tokens: it reads no
-    `qwed.version`.
+- **SQL: only a query may stand in a CTE or subquery (#652).** `SQLVerifier`
+  and `SQLGuard` checked the type of the top statement, so another statement
+  inside a CTE was admitted: `WITH c AS (COMMIT) SELECT 1`, and the same with
+  `INSTALL httpfs`, `KILL 1` or `REFRESH TABLE users`. No database is known to
+  run these there. The body of a CTE, each side of a `UNION` and the body of a
+  subquery must now be a query (or `VALUES`, or in a `FROM` the tables of a
+  bracketed join). ClickHouse's `WITH 1 AS x`, DuckDB's `PIVOT`, `SUMMARIZE`
+  and `DESCRIBE`, and a writable CTE in the write mode stay allowed.
+  `DESCRIBE`, `EXPLAIN` and `PIVOT ... ON` as a subquery are refused in the
+  other dialects, and so is Trino's `WITH FUNCTION`.
 
 ### Changed
 
-- **An attestation's format names its one algorithm (#736).** The signature
-  algorithm and the hash were written as literals wherever the server makes
-  or checks a token, with no planned way to add a second. A format is now
-  named by a token's `typ` and `qwed.version`, each format names exactly
-  one algorithm, one kind of key and one hash, and they are listed in one
-  place (`qwed_new.core.attestation_formats`). Both formats issued today
-  are ES256 with SHA-256, so no token changes.
-  - The server signs with its format's algorithm, accepts only the
-    algorithms of the token type's known formats, and holds a verified
-    token to its format's one algorithm. A new algorithm is a new format
-    version beside the old one, never a negotiation.
-  - **Behaviour change:** a token with a good signature whose
-    `qwed.version` is missing or is not one this release knows is refused,
-    where it was accepted. The server has never issued such a token.
-  - Each key in `/.well-known/jwks.json` says the algorithm of its kind,
-    and a key no format uses is not published (503).
-  - ADR-005 has the decision, and spec v1.1 a section on formats (7) and
-    a conformance point: refuse a format you do not know.
-  - The four SDKs check the format as well. The Python SDK holds a
-    verdict's and a document's token to their formats; the TypeScript, Go
-    and Rust SDKs, which verify verdicts' tokens, refuse one whose
-    `qwed.version` is not `1.0` or `1.1` (#734). Each already accepted
-    ES256 only.
-  - A hash reference (`proof_ref`, `proof_hash`, `document_hash`) is
-    checked against the tags its format lists, in place of a `sha256:`
-    literal. Another hash is another tag in that list, not another field.
-    What is accepted is unchanged: `sha256:` and 64 lower-case hex digits.
-  - Not built yet: the server has one signing key, so a format with
-    another kind of key cannot be issued until each format has its own.
+- **The TypeScript SDK no longer sends the API key over plain http to
+  another machine (#829).** `QWEDClient` took any `baseUrl` and sent the
+  key, and every query, to it: to `http://qwed.example.com` in clear text,
+  for anyone on the path to read. A client is now made only for
+  `https://`, or for `http://` to this machine (`localhost`, a loopback
+  address), the rule its key fetch already used (#735), now shared
+  (`transportIsProtected`); any other `baseUrl` throws
+  `InsecureTransportError` (a `QWEDError`, code `QWED-TRANSPORT-001`) when
+  the client is made, before any request. The URL is read as `fetch` reads
+  it, so the host checked is the host asked, whatever userinfo, case,
+  tabs, Unicode or numeric form it has (`127.1` is `127.0.0.1` to both),
+  and the request is sent to the URL checked. A `baseUrl` that a browser's
+  `fetch` can read against the page it is on is refused: with a scheme
+  and no `//`, `https:host` is a path on the page's own server to an https
+  page and the server `host` to any other reader. Each request's
+  URL is checked again, so a `baseUrl` changed after the client was made
+  sends nothing. The error names only the URL's scheme, host and port.
+  Requests no longer follow redirects, which could take the
+  key and a POST body elsewhere; the Python SDK does not follow them
+  either. An API request answered with a redirect (301, 302, 303, 307 or
+  308) throws `QWEDError` with code `QWED-TRANSPORT-002`, and nothing is
+  sent on; a redirect on the attestation key fetch is, as before, a key
+  fetch failure (`QWED-ATTEST-001`). The spaces around `baseUrl` are
+  trimmed.
+  - **Upgrading:** a client of a remote server over plain http either
+    moves to https, or passes `allowInsecureHttp: true` (only `true` or
+    `false`; anything else throws `TypeError`) where the network to the
+    server is trusted. That client still does not fetch the server's
+    attestation keys in the clear: to verify attestations it must be given
+    them pinned (`jwks`), and without them `getJwks()` and
+    `verifyAttestation()` reject, as before. A server that answers with a
+    redirect is now an error. A `baseUrl` with a scheme and no
+    `//` (`https:host`, `https:/host`) or with no scheme (`/qwed`) throws,
+    with or without the opt-in: write it in full (`https://host`), or, for
+    a path on the page's own server, pass
+    `new URL('/qwed', location.href).href`. `keyFetchRefusal` read any
+    value as text; it now takes, as `transportIsProtected` does, only a
+    string or a `URL` of the SDK's own realm, and refuses any other value,
+    such as a `URL` made in another realm, one of a subclass or one with
+    its own `toString`: pass its `href`.
+  - Regression tests: `sdk-ts/tests/transport.test.ts`.
+- **The Go SDK no longer sends the API key over plain http to another
+  machine (#828).** The client took any base URL and sent the key, and every
+  query, to it. A request is now sent only over `https://`, or `http://` to
+  this machine (`localhost`, a loopback address), the rule its key fetch
+  already used (#735), now shared. Any other returns an error that wraps the
+  new `ErrInsecureTransport`, before anything is sent; it names only the URL's
+  scheme, host and port. `NewClient` is unchanged and returns no error.
+  - **Redirects are not followed.** `net/http` sent the key, and with a 307 or
+    308 the query too, on to any host a redirect named. An API request answered
+    with a redirect (301, 302, 303, 307 or 308) now returns a `*QWEDError` with
+    code `QWED-TRANSPORT-002`, whatever the `CheckRedirect` of a client given
+    with `WithHTTPClient`. One whose `Location` is not a URL is `net/http`'s
+    own error, without that code. A redirect on the attestation key fetch is
+    still `ErrKeysUnavailable`.
+  - **`http://LOCALHOST` no longer goes to the proxy.** With `HTTP_PROXY` set,
+    `net/http` keeps requests to `localhost` from the proxy, but only when the
+    name is in lower case. In capitals the key, and the fetch of the
+    attestation keys, went to the proxy in clear text. The name is now sent in
+    lower case.
+  - `KeyFetchRefusal` no longer takes `localhost` spelt with a long s (U+017F)
+    for `localhost`.
+  - **Upgrading:** a client of a remote server over plain http either moves to
+    https, or adds `WithAllowInsecureHTTP()` where the network to the server is
+    trusted. That client still does not fetch the server's attestation keys in
+    the clear: give it them with `WithJWKS`. A server that answers with a
+    redirect is now an error: set the base URL to the server itself.
+  - Regression tests: `sdk-go/transport_test.go`.
+- **The Rust SDK no longer sends the API key over plain http to another
+  machine (#830).** The client took any base URL and sent the key, and every
+  query, to it. A request is now sent only over `https://`, or `http://` to
+  this machine (`localhost`, a loopback address), the rule its key fetch
+  already used (#735), now shared. Any other returns the new
+  `Error::InsecureTransport`, before anything is sent; it names only the URL's
+  scheme, host and port. `new` and `with_options` still return `Self`.
+  - **Redirects are not followed.** `reqwest` sent the key, and with a 307 or
+    308 the query too, on to any host a redirect named. An API request answered
+    with a redirect (301, 302, 303, 307 or 308) now returns `Error::Api` with
+    code `QWED-TRANSPORT-002`. A redirect on the attestation key fetch is still
+    `AttestationError::KeysUnavailable`.
+  - **`http://localhost` no longer goes to the proxy.** With `HTTP_PROXY` or
+    `ALL_PROXY` set, `reqwest` sent requests to this machine, and the fetch of
+    the attestation keys, to that proxy in clear text. They now go straight to
+    this machine. Other requests still use the proxy.
+  - **A base URL with no host is refused.** `https://` or `https:/` took a host
+    from the path: the key went to a host named `verify`.
+  - **Upgrading:** a client of a remote server over plain http either moves to
+    https, or adds `.with_allow_insecure_http()` where the network to the
+    server is trusted. That client still does not fetch the server's
+    attestation keys in the clear: give it them with `.with_jwks(...)`. A
+    server that answers with a redirect is now an error: set the base URL to
+    the server itself. A `match` on `Error` that names every variant needs an
+    arm for `InsecureTransport`.
+  - Regression tests: `sdk-rust/tests/transport.rs`,
+    `sdk-rust/src/transport.rs`.
+- **The Python SDK and the CLI no longer send requests for this machine to a
+  proxy (#852).** With `HTTP_PROXY` or `ALL_PROXY` set, or a proxy in the
+  system settings of Windows or macOS, `httpx` sent a request for
+  `http://localhost:8000`, the default `base_url`, to that proxy in clear
+  text, API key and query included. The proxy could also answer it, and serve
+  its own attestation keys. Plain http to this machine (`localhost`, a
+  loopback address) now goes straight there, from `QWEDClient`,
+  `QWEDAsyncClient` and the integrations that use them, and from `qwed init`
+  (the signup password), `qwed doctor`, `qwed context` and `qwed audit` (the
+  access token). `https://` requests still use the proxy, which sees only the
+  tunnel, and so does plain http to another machine with
+  `allow_insecure_http=True`.
+  - **`base_url` cannot be changed on a client.** Code that set
+    `client.base_url` got past the check of #816, and would get past this one:
+    the API key went in clear text to the new URL. It also kept the first
+    server's attestation keys. It now raises `AttributeError`.
+  - **Upgrading:** make another client for another server, where code changed
+    `client.base_url`. A server at `http://localhost` that was reached only
+    through a proxy no longer is: give its own URL, over https.
+  - Regression tests: `tests/test_issue_852_local_proxy.py`.
+- **GitHub Action: a completed scan with findings is `VERIFIED` and `DENY`,
+  not `UNVERIFIABLE` (#841).** `scan-code`, `scan-secrets` and `verify-shell`
+  now follow ADR-003 as `/verify/code` does: what the rules matched is proven,
+  and it is not admitted. Like every `VERIFIED` result, it has a `proof_ref`,
+  which commits to the statement and the scan's evidence, findings included;
+  the `verification_context` document lists each one's file, type and, where the
+  scan has one, line (`scan-secrets` never does): the first 100, with
+  `findings_sha256` over all of them. It never holds the matched text. `admission`, `verified`,
+  `findings_count`, the badge and the exit status do not change. A scan that
+  could not complete is `UNVERIFIABLE`, as before, even with findings.
+  **A workflow that reads `verdict` must change:** one that treats `VERIFIED`
+  as a pass would now pass a scan with findings when `fail_on_findings` is
+  `false`, and one that looks for `UNVERIFIABLE` would miss them. Use
+  `admission == 'ADMIT'` or `verified == 'true'`.
+- **ADR-003 says what `VERIFIED` means for engines that match patterns
+  (#841).** A rule matched, or none did, in the input that was read; not that
+  code can be exploited, or is safe.
 
-### Removed
+### Fixed
 
-- **The unused `qwed/` directory, with its HS256 `AttestationGuard` (#740).**
-  `qwed/guards/attestation_guard.py` signed "attestations" with HS256 and a
-  shared secret (`QWED_ATTESTATION_SECRET`), with no expiry, `proof_ref` or
-  admission. Nothing used it: the server and the SDKs attest with ES256
-  (`qwed_new.core.attestation`), and the directory was never in a package,
-  so no installation had it. With a shared secret, whoever can check a
-  token can also make one, and the class could be taken by its name for
-  QWED's attestation. The two other files there, `DisclaimerGuard` and
-  `SACChunker`, were unused and unpackaged too, and go with it.
+- **SQL: `SELECT count(*)` is no longer refused when the table has a protected
+  column (#650).** It counts rows and reads no column. `SELECT *`,
+  `count(password)`, `count(users.*)` and `count(DISTINCT u.*)` stay refused.
+- **`SQLGuard(allow_mutation=True)` says "One data change ..." when it passes a
+  write (#721),** not "One read-only statement ...". The decision is the same.
+- **`ExfiltrationGuard` finds a JWT by its header.** Right after a letter or a
+  digit, a token was found only when its claims start as compact JSON, so one
+  with the claims `{}`, or claims with a space or a line break first, passed.
+  A first part that holds a JSON member named `alg` now makes it a token,
+  whatever its claims are. This also finds an encrypted token with an empty
+  second part, an unsecured token (`header.claims.`, with no signature), and a
+  header with white space or JSON escapes. Text such as
+  `surveyJson.items.first`, or a header alone, still passes.
+- **GitHub Action: the `verification_context` document says what was checked
+  (#841).** Its formal statement read "passed with no findings" for every
+  `VERIFIED` result of the `verify` action, a claim proven false included.
+  It now says whether the result was admitted, and a scan's says how many
+  files were scanned and how many findings of each type were reported. The `proof_ref` of a
+  clean scan changes with it.
+- **GitHub Action: declared outputs, and the release as the verifier
+  version (#838).** `action.yml` now declares every output the Action
+  writes: `verdict`, `admission`, `proof_ref` and `verification_context`,
+  and `irac_score`, `process_rate` and `findings` from `verify-process`.
+  `output_format` lists `verification-context`. The descriptions and the
+  README say that the `verification_context` document is unsigned v1.0, so
+  a consumer following the QWED Security integration contract treats it as
+  `DENY`, and what `admission` and `fail_on_findings` each decide. The
+  document's `verifier_version`, which `proof_ref` commits to, and the
+  SARIF tool version are now the package version rather than a fixed
+  "3.1.0" and "3.0.0", so documents from two releases can be told apart;
+  the log banners no longer say "v3.0". A clean scan's `proof_ref` changes
+  with the release. `docs/THREAT_MODEL.md` §6.2 names the risk of passing
+  the document on as an admitted result.
+- **The Python SDK always checks the issuer (#840).** `verify_attestation`,
+  `verify_document_attestation` and `verify_checkpoint` given `issuer=None`,
+  and a client made with it, checked no issuer at all: a token of any issuer
+  passed, if a key in the JWKS signed it. `None` is now the default issuer
+  (`did:qwed:node:local`), as in the TypeScript, Go and Rust SDKs. A list or
+  other collection of issuers, which accepted any one of them, is refused, as
+  is any other value that is not text: verify with one issuer and its keys at
+  a time.
+- **The Python SDK compares the issuer itself (#840).** It left that to PyJWT,
+  and PyJWT 2.10.0, which the SDK's requirements allow, takes any part of the
+  expected issuer for it (CVE-2024-53861): with `did:web:issuer.example`
+  expected, a token signed by a pinned key passed with `did:web:issuer` or an
+  empty `iss`. The two must now be equal, whatever the PyJWT version.
+- **A Verification Context document nested too deeply is refused, not an error
+  (#840).** The schema check needs more of the stack than signing does, so a
+  document of some depths could be signed and then raise `RecursionError` in
+  `validate_document`, `is_valid_document` and `resolve_document_proof_ref`: a
+  500 from `/verification-context/validate` and `/resolve`, and a traceback
+  from `qwed context`. It is now not valid, and does not resolve.
+- **The QWED Security integration contract says what it admits (#839).** It
+  was titled v1.0 and accepted "v1.0, or v1.1 with its `attestation`", while
+  its rules admit only a signed v1.1 document. It now says so throughout, and
+  that it is stricter than spec v1.1 §4 on purpose.
 
-## [14.0.0] - 2026-12-07
+### Added
 
-A major release. It fixes one advisory found in the project's own review:
-`redact_pii` took time quadratic in its input, so one request to
-`/verification-context/from-diagnostic` with a long query held a server
-thread for minutes. It also changes what that route returns: a verdict is
-restated in a document only if the engine, run again, reproduces it, where
-a valid attestation was enough before. The stats dataset fingerprint covers
-the whole dataset, and two caches answer only for the inputs they stored.
-The Go module path ends in `/v14`. Read "Upgrading to 14.0.0" below. The
-soundness eval has 207 known-answer claims, 0 accepted wrongly.
+- **README: when to use the Action's scan modes and when QWED Security
+  (#842).** A table sets the two side by side: where each runs, what it reads
+  and refuses, languages, repository policy, whether the result is signed, and
+  cost.
+- **How to verify a document from an issuer that is not a QWED server
+  (#840).** The integration contract has a section on it: pin the issuer's
+  JWKS and its `iss`, hold each issuer's keys apart, and the calls that verify
+  such a document. `sdk-fixtures/documents/signed-by-another-issuer.json` holds
+  signed documents to test with: 4 that verify and 40 that must be refused,
+  each with its reason. The Python tests run them; the other SDKs are to use
+  them when they check a document's attestation.
+
+## [18.0.1] - 2026-12-24
+
+A patch release. It fixes one advisory found in the project's own review:
+`ExfiltrationGuard` let a card number inside a sentence through, and other
+data next to a letter or `_`. It has the code of 18.0.0 and this fix, and
+nothing else: the other changes merged since 18.0.0 are not in it. Read
+"Upgrading to 18.0.1" below. No verdict of a verification engine changes, and
+none of their `proof_ref`s does. A Verification Context document made by the
+API names the QWED version, so its `proof_ref` differs, as after every release.
+
+### Upgrading to 18.0.1
+
+- **From 18.0.0:** nothing to change in your code. There is no database
+  change, no token format change and no new setting.
+- **More is refused.** `ExfiltrationGuard`, and the agent routes of the API
+  that use it, refuse some text they let through before. Most of it holds
+  the data the guard looks for. Some does not: a list of four-digit numbers
+  with only spaces between them is refused when four in a row read as a valid
+  card number. Commas between the numbers avoid it.
+- **`SovereigntyGuard`** keeps text with an SSN written with hyphens or spaces
+  next to a letter or `_` with a local provider. It could go to an external
+  one before.
+- **From 17.0.3 or earlier:** "Upgrading to 18.0.0", below, applies as it is
+  written. Install 18.0.1 where it says 18.0.0.
+- **Go:** `go get github.com/QWED-AI/qwed-verification/sdk-go/v18@v18.0.1`.
+  The Go, TypeScript and Rust SDKs change only their version.
+- **GitHub Action:** pin `QWED-AI/qwed-verification@v18.0.1`.
 
 ### Security fixes (advisories)
 
 One advisory, found in the project's own review. It is published on the
-repository Security tab once 14.0.0 is on PyPI, so its link opens from
-then. It affects versions 7.1.0 to 13.0.2; upgrading is recommended.
+repository Security tab once 18.0.1 is on PyPI, so its link opens from then.
+It affects versions 4.0.0 to 18.0.0; upgrading is recommended.
 
-- **`redact_pii` reads a long text in linear time
-  ([GHSA-5pvf-gp6r-x9px](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-5pvf-gp6r-x9px),
-  medium).** Its e-mail pattern had no anchor on the left, so on a long run
-  of letters, digits or dots with no `@` the regex engine began a match at
-  every character and read to the end of the run each time: 80,000
-  characters took 9 seconds, and twice the text four times as long.
-  `/verification-context/from-diagnostic` passes the caller's `query` to it
-  before writing the audit row, and until #733 the route had no limit on
-  its body, so one authenticated request with a long query held a server
-  thread for minutes, and a few dozen held every thread of the pool. It
-  affects 7.1.0 to 13.0.2.
-  - `redact_pii` searches the e-mail pattern as the guards search theirs
-    since GHSA-v3m4 (`RunSearch`): after a failed attempt it goes on from
-    the end of the run. It redacts exactly what it redacted before;
-    `PII_PATTERNS` is unchanged. 10,000,000 characters take under a second.
-  - Regression tests: `tests/test_ghsa_5pvf_redact_pii_linear.py`.
+- **`ExfiltrationGuard` finds card numbers and other data next to ordinary
+  text ([GHSA-gx5x-fj2c-cg2h](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-gx5x-fj2c-cg2h),
+  medium).** A card number was found only alone or after
+  punctuation: "charge my card 4111 1111 1111 1111 today" passed. So did a US
+  SSN with hyphens, an AWS access key, an IBAN or a JWT next to a letter or
+  `_`, and an IBAN in its printed groups of four. `verify_outbound_call`,
+  `scan_payload` and the API's agent routes now refuse them, but for the cases
+  under "Still missed". Card numbers and
+  IBANs found this way must have valid check digits. MasterCard's 2221 to 2720
+  range is new. `SovereigntyGuard` also keeps an SSN written with hyphens or
+  spaces next to a letter or `_` with a local provider.
+  - **Upgrading:** some payloads that passed are now refused. One is a list of
+    four-digit numbers with only spaces between them, when four in a row read
+    as a valid card number.
+  - **Still missed:** an IBAN right after a capital letter; an AWS access key
+    right before a capital letter or a digit; a card number or an SSN with a
+    digit right next to it, and an IBAN right after one. `ExfiltrationGuard`
+    looks for an SSN only with hyphens, not with spaces or as nine digits
+    together; `SovereigntyGuard` finds the nine digits only with no letter,
+    digit or `_` next to them.
+  - Encoded data and data in the destination URL are still not read.
+  - Regression tests: `tests/test_exfiltration_guard_data_in_text.py`.
 
-### Upgrading to 14.0.0
+## [18.0.0] - 2026-12-20
 
-- **`/verification-context/from-diagnostic`** (#733). A `VERIFIED`
-  diagnostic is now decided again by its engine.
-  - For a SQL answer, send what the engine had besides the query:
-    `engine_inputs={"schema_ddl": ..., "dialect": ...}`. Without the
-    schema the document is `BLOCKED`. Code and maths answers need nothing
-    more, unless the code was verified as another language than Python
-    (`{"language": ...}`).
-  - A natural-language, agent, stats or other answer whose engine cannot
-    be run again gives a `BLOCKED` document, where it gave `VERIFIED`.
-    Use the answer itself, with its own `admission` and attestation.
-  - A `VERIFIED` document names the engine as its verifier whether or not
-    it is admitted, and the `constraint_id` of an admitted one is
-    `verification_context.reverified_admit`
-    (`verification_context.attested_admit` before).
-  - The request body is capped at about 1 MB.
-- **Stats `dataset_sha256`** (#737). The value for a given dataset is not
-  the one earlier releases gave, so a stored value cannot be compared with
-  a new one. A dataset with a cell that has no exact encoding (a list, an
-  array, an object of the caller's) is `BLOCKED`; one read from CSV has
-  none.
-- **`qwed_new.core.cache`** (#744). Two texts that differ only in
-  whitespace are separate entries; with the cache enabled, a `dsl_code`
-  that is not text, or variables with a tuple or a key that is not text,
-  raise `TypeError` (a disabled cache does no work on `get` and `set`,
-  and raises for nothing). Redis entries an earlier release stored are not
-  read.
-- **Go:** import `github.com/QWED-AI/qwed-verification/sdk-go/v14`. The
-  Go, TypeScript and Rust SDKs have no API changes.
-- **Python SDK:** `create_verification_context_from_diagnostic` takes
-  `engine_inputs`.
+A major release. It fixes two advisories found in the project's own review.
+The LangChain and CrewAI integrations of the Python SDK took
+`block_on_failure` and never read it, so an output QWED refused carried on.
+`SchemaVerifier` rounded a claimed tax or total before comparing it, so a
+wrong amount was admitted. The Python SDK also no longer sends the API key
+over plain http to another machine (#816). The major version is for calls
+that worked and now raise or are refused: a `block_on_failure` gate that
+raises, a remote `http://` base URL, and `SchemaVerifier` verdicts. The
+`langchain` and `crewai` extras now need LangChain 1.x and CrewAI 1.x. The
+Go module path ends in `/v18`. No server route's answer changes. Read
+"Upgrading to 18.0.0" below.
 
-### Security hardening
+### Upgrading to 18.0.0
 
-- **`/verification-context/from-diagnostic` restates only what the engine
-  reproduces (#733).** The route took a verdict on the attestation alone: a
-  token that verified was enough for `VERIFIED`, one that also signed
-  `ADMIT` was enough for `ADMIT`, and the engine was not asked. Nothing was
-  wrong with a token the server issued, but whoever could make one (a
-  stolen signing key, a forged signature) could turn any statement,
-  `2 + 2 = 5` included, into a server-signed `VERIFIED` / `ADMIT` document
-  naming the engine as its verifier. A token records a decision; it does
-  not take the place of the check.
-  - For a `VERIFIED` diagnostic whose token checks out, the engine the
-    token names is run again on the statement.
-    - It reproduces the verdict (`VERIFIED`, the `proof_ref` the token
-      binds): the document is `VERIFIED` and names the engine as its
-      verifier. It is `ADMIT` if the token also signs `ADMIT` and the
-      admission rule admits the fresh result (`constraint_id`
-      `verification_context.reverified_admit`; it was
-      `verification_context.attested_admit`), and `DENY` otherwise
-      (`verification_context.reverified`).
-    - It does not, or cannot be run again: the document is `BLOCKED`
-      (`verification_context.attested_not_reverified`), and records what
-      the token attests under `attested_proof_ref` and
-      `attested_admission`.
-    - Both record the engine and the outcome under `reverification`.
-  - Maths, code and SQL can be run again, under the limits of their
-    `/verify` routes, four runs of each engine at a time; a run past that
-    is refused at once (`engine_busy`), not queued. The request takes
-    `engine_inputs`, what the engine had besides the statement:
-    `schema_ddl` (required) and `dialect` for SQL, `language` for code,
-    `context` for maths. They are not signed and need not be: what counts
-    is whether the engine, given them, reproduces the verdict and its
-    `proof_ref`. Inputs that lead it to another result block the document;
-    inputs it reads the same way (`py` for `python`, or any maths `context`
-    for a statement with `=`, whose verdict does not depend on it)
-    reproduce the same result.
-  - The route's body is capped at 1 MB plus room for the diagnostic and
-    its token; the statement and the engine's inputs are held to 1 MB.
-  - `QWEDClient` and `QWEDAsyncClient`:
-    `create_verification_context_from_diagnostic(..., engine_inputs=...)`.
-  - **Behaviour change:** a `VERIFIED` diagnostic from a natural-language,
-    agent, stats or other answer whose engine cannot be run again now
-    gives a `BLOCKED` document, where it gave `VERIFIED`; so does a SQL
-    answer sent without its schema. Send `engine_inputs` for SQL; for the
-    others, use the answer itself, with its own `admission` and
-    attestation.
+- **Python SDK over plain http (#816):** a `QWEDClient` or
+  `QWEDAsyncClient` whose `base_url` is `http://` to another machine raises
+  `InsecureTransportError` (a `ValueError`) when it is made. Move to
+  `https://`. `allow_insecure_http=True` turns the check off: the client
+  then sends the API key and every query in clear text, so pass it only
+  where the network to the server is trusted. The LangChain, LlamaIndex and
+  CrewAI integrations take `https://` or this machine only.
+- **LangChain (GHSA-fw54-g3rr-hvhm):** install with `qwed[langchain]`, which
+  now needs `langchain-core>=0.3.0` and `langchain>=1.0.0`. With
+  `block_on_failure=True` the callback raises `QWEDVerificationBlocked` for
+  an output QWED did not verify, and for an output with no check. Streaming
+  from a model is refused, and so is a call of a tool that is not a QWED
+  tool. A `with_fallbacks` runnable catches the exception by default: pass
+  `exceptions_to_handle` without it if a refusal must stop the run. Not
+  gated, as LangChain sends the callback no event for them: chunks a
+  runnable that is not a model yields during `stream`, a chat model's v3
+  event stream without token callbacks, and a completion from LangChain's
+  cache for a model run on its own (see the advisory entry below).
+  `QWEDVerifiedChain(auto_correct=True)` warns and has no effect.
+- **CrewAI (same advisory):** install with `qwed[crewai]`, which now needs
+  `crewai>=1.0.0`. With `block_on_failure=True` a `QWEDVerifiedAgent` raises
+  `QWEDVerificationBlocked` for an output QWED did not verify. It may use
+  only the QWED tools; another tool, `mcps`, `apps`, delegation, code
+  execution, streaming, a `step_callback` or `callbacks`, and memory raise.
+  A structured output's field declared with `exclude=True` is sent to the
+  server only with `send_excluded_fields=True`; without it the gate raises.
+  `auto_correct=True` warns and has no effect.
+- **`SchemaVerifier` (GHSA-wmqm-r7m7-wqfm), for library callers:**
+  - refused now: a claimed tax or total that matched only after rounding;
+    an amount finer than the currency's minor unit (an `ERROR`, where it was
+    a `WARNING` for floats only); `tax` and `tax_amount` that differ; a
+    wrong amount inside `not`, `oneOf` or a later `anyOf` branch;
+  - a currency with no numeric minor unit in ISO 4217 List One, other than
+    BTC and ETH, is `UNVERIFIABLE` (`schema_verifier.unknown_currency`):
+    a code outside the list, a listed code with none (XAU, XTS, XXX), one
+    that is not text, and one written in another case or with spaces;
+  - valid now: a UCP transaction whose total counts its `tax_amount`, and a
+    sum longer than 28 digits that adds up;
+  - with a currency, the evidence names the rounding of the computed tax
+    (`tax_rounding`), so those `proof_ref`s change. With no currency they do
+    not;
+  - `CURRENCY_PRECISION` is a read-only table and is no longer read from an
+    instance or a subclass.
+- **Go:** the module path ends in `/v18`:
+  `go get github.com/QWED-AI/qwed-verification/sdk-go/v18@v18.0.0`, and
+  change each import from `.../sdk-go/v17` to `.../sdk-go/v18`.
+- **GitHub Action:** pin `QWED-AI/qwed-verification@v18.0.0`.
+- **Not changed:** no server route's answer, no database column, no token
+  format and no server `proof_ref`. The server image changes only its
+  version. Tokens issued by 17.0.3 still verify.
+- **From 17.0.2 or earlier:** read "Upgrading to 17.0.3" in
+  [the archive](docs/CHANGELOG-archive-16-17.md), too, and the guides it points to.
+
+### Security fixes (advisories)
+
+Two advisories, found in the project's own review. They are published on
+the repository Security tab once 18.0.0 is on PyPI, so their links open
+from then. GHSA-fw54-g3rr-hvhm affects the Python SDK's LangChain and
+CrewAI integrations from 2.0.0 to 17.0.3. GHSA-wmqm-r7m7-wqfm affects
+`SchemaVerifier`, a library class that no server route uses, from 2.4.0 to
+17.0.3. Upgrading is recommended.
+
+- **The LangChain callback's `block_on_failure` blocks
+  ([GHSA-fw54-g3rr-hvhm](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-fw54-g3rr-hvhm),
+  low).** `QWEDVerificationCallback` took `block_on_failure`, stored it and
+  never read it, since the module was added (2.0.0): with it set, an output
+  QWED refused was recorded and then carried on to the caller (#795). Now,
+  with it set, the callback is a gate: an output passes only if it had a
+  check and QWED verified every check. Otherwise the callback raises
+  `QWEDVerificationBlocked`, which carries the output's record, and
+  `raise_error` makes LangChain pass it to the caller: `invoke` returns
+  nothing.
+  - **Blocked:** a failed, BLOCKED or UNVERIFIABLE check, a check that could
+    not run, an output with no check (such as prose with no math, code or
+    SQL in it), and a value in a run's output that is not text.
+  - **Streaming from a model is refused:** a streamed token reaches the
+    consumer before the output can be checked, so the first one raises.
+    Call `invoke` on a model that does not stream. A runnable that is not a
+    model and yields its own chunks is not gated during `stream`: LangChain
+    gives a callback no event for them, so they reach the consumer before
+    the run's output is checked.
+  - **What is read:** in a model's own output, the message's text (as
+    LangChain extracts it) and its tool calls; other content blocks there
+    (an image, a model's reasoning) are not checked. In a run's output, a
+    message whose content is not a string is UNVERIFIABLE, as a whole. A
+    `with_fallbacks` runnable catches `QWEDVerificationBlocked` by default
+    and runs its fallback; pass `exceptions_to_handle` without it if a
+    refusal must stop the run. LangChain sends a callback no event for a
+    completion from its LLM cache, or for a chat model's v3 event stream
+    without token callbacks, so a cached answer from a model run on its
+    own, and such a stream, are not gated; a model inside a chain is
+    covered by the chain's check.
+  - **Tools:** a model may call the QWED tools (`qwed_verify`,
+    `qwed_math`, `qwed_logic`, `qwed_code`), which check their own input. A
+    call of any other tool is UNVERIFIABLE, as no check reads its
+    arguments, and blocks before the tool runs. A message that only calls
+    tools has no text to check. The QWED tools carry the tag
+    `qwed:verifier` (`QWED_TOOL_TAG`); a tool registered under one of their
+    names without it is stopped when it starts.
+  - **Where outputs are checked:** every model's output in `on_llm_end`;
+    every run's output in `on_chain_end`, read through messages, dicts and
+    lists. The outermost run the callback sees is the gate. A nested run is
+    checked too, so a step cannot act on refused output, but a nested text
+    with no check passes. A user, system or tool message that is a run's
+    result, sits in a result field, or makes up a list with no model's
+    message in it is UNVERIFIABLE. In a list with a model's message in it (a
+    transcript) only the messages after the last user message are read, so
+    a conversation's history is not sent again.
+    Within one outermost run, text whose checks passed and the run's own
+    input are not sent again; runs that share the callback share nothing.
+  - Regression tests: `tests/test_langchain_1x.py`.
+- **CrewAI's `block_on_failure` blocks (same advisory).**
+  `qwed_sdk.crewai.VerificationConfig` took `block_on_failure` and
+  `auto_correct` and never read them, since the module was added (2.0.0):
+  `QWEDVerifiedAgent` built a plain CrewAI agent, so nothing it produced
+  was checked, and `verify_output` only recorded a failure. Now, under
+  `block_on_failure=True`, the agent is a gate (the agent keeps a copy of
+  its config, so a config shared with other agents and changed later
+  does not change it):
+  - **Outputs:** every output of its tasks (`Crew.kickoff`, `akickoff`,
+    `kickoff_for_each`) and of the agent's own `kickoff`, `kickoff_async`
+    and `akickoff` is sent to QWED. One QWED did not verify (BLOCKED,
+    UNVERIFIABLE, an error) raises `QWEDVerificationBlocked`, which carries
+    its record, before the output reaches the next task or a task callback.
+    `verify_output` raises the same way.
+  - **Tools:** only the QWED tools may run (the exact classes, not a
+    subclass or a tool with the same name). An agent built with another
+    tool, `mcps`, `apps`, delegation or code execution, or with
+    `enabled=False`, raises `ValueError`. A tool given later (by a task, by
+    the crew, or added by CrewAI itself) blocks before the model runs, and,
+    on CrewAI releases with tool hooks, a call of any other tool does not
+    run and blocks the output.
+  - **Streaming is refused:** a model or crew that streams raises before it
+    runs, since a streamed token reaches the caller before the output can
+    be checked. So is a `step_callback` or `callbacks` on the agent (a
+    crew's `step_callback` is set on its agents when it starts): they get
+    the model's text during the run. So are memory (the agent's, or the
+    crew's) and a `kickoff(artifact=...)`: CrewAI saves the output to them
+    before it returns it, so before it is checked.
+  - **Structured output:** the structured value CrewAI keeps beside the
+    text (`pydantic`, `json_dict`), which another model call may have made,
+    is checked too, every field of it: extra and computed fields, root
+    models, dataclass fields, and the text a serializer adds in Python or
+    JSON mode. A field declared with `exclude=True` (or an `exclude_if`
+    that is true for its value, or raises), in the model's class or in a
+    pydantic base class whose schema a parent model may serialize it by,
+    which the model's normal serialization leaves out and which may hold what should not
+    leave the process, is sent to the QWED server only with
+    `send_excluded_fields=True` (`VerificationConfig`, `verified_task`, the
+    integrations agent's config). A standard dataclass's exclusions are
+    read from pydantic's schema for it (through any validator around its
+    fields) and from that of every model it is read in; one that no schema
+    describes is refused without consent, and the next check asks again. Without it the gate and a blocking
+    `verified_task` raise, since the output cannot be checked in full, the
+    integrations agent replaces the output with an error message, and a
+    `verified_task` that only records sends neither the field nor any
+    serialized form of a model that holds it, at any depth; it sends that
+    model's other fields, and not the output's text or `json_dict`, which
+    may hold the same value; beside a structured value it cannot read, it
+    sends nothing (#821). Known limitation: with `output_json`, CrewAI's
+    `json_dict` already leaves excluded fields out, but the output carries
+    no model class, so a value the model wrote for such a field into the
+    text is not recognized.
+    QWED reads a bounded set of
+    types: text, numbers, booleans, `None`, lists, tuples, sets, `dict`s,
+    pydantic models, dataclasses, enums, `bytes`, dates and times,
+    `Decimal`, `UUID`, paths, IP addresses and pydantic URLs. A value of
+    any other type (a plain object, a lock, a NumPy array, a mapping that
+    is not a `dict`, a pydantic secret, of which only the mask could be
+    checked, a value that contains itself), or a value that raises while
+    it is read (a computed field, a serializer), cannot be shown to
+    be checked: the output blocks with `UNVERIFIABLE` or `ERROR`, the
+    original error on the exception chain (`UnreadableOutput`). A task with `output_pydantic` or `output_json` whose
+    agent returns text blocks, since the task makes that value after the
+    check. A set gives one text in every process. What a serializer
+    returns keeps its order, which is the order the caller gets, in any
+    mode (a serializer can read the mode), wherever it is attached (an
+    item type, a type alias) and under an alias; so a set a serializer returns may
+    give a different text in another process. The original
+    value is handed on. A computed field or serializer is read while the
+    output is checked, and more than once (a computed field when the
+    fields are read and in each serialization mode, a serializer in each
+    mode it runs in): one that has side effects, or reads state that
+    changes, can give other text afterwards.
+  - `QWEDVerifiedCrew(block_on_failure=...)` (by default on when an agent
+    blocks) raises when QWED did not verify the crew's final output, and
+    `verified_task(block_on_failure=True)` raises before the callback runs.
+    Both take `base_url`, the QWED server (by default
+    `http://localhost:8000`), as the agent does. The crew uses only the
+    server and key it is given, never its agents': its output holds the
+    whole crew's work. A blocking crew whose agents use another server
+    than the default, given no `base_url`, raises `ValueError`; an output
+    it cannot read raises `QWEDVerificationBlocked` with `ERROR`.
+  - From CrewAI 1.5, whose `kickoff` gives the model tools of its own,
+    the gate needs CrewAI's tool hooks; a release that should have them
+    and does not is refused. Releases before 1.5 give the model only the
+    agent's tools and those of `mcps` and `apps`, which are checked before
+    each run.
+  - `auto_correct=True` warns (`DeprecationWarning`) and has no effect.
+  - Not covered: an output a task guardrail of the caller's own replaces
+    after the check; the outputs of agents that are not QWED agents (in a
+    hierarchical crew, the manager's), where `QWEDVerifiedCrew` checks the
+    crew's final output; and CrewAI's event bus, whose listeners (tracing,
+    the caller's own) get events with the model's text during a run, as
+    LangChain's callbacks do.
+  - Regression tests: `tests/test_crewai_block_on_failure.py`.
+
+- **`SchemaVerifier` no longer rounds a claimed amount before comparing it
+  ([GHSA-wmqm-r7m7-wqfm](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-wmqm-r7m7-wqfm),
+  low, #818).** `verify_ucp_transaction`, and `verify(..., currency=...)`
+  for `total`, `tax` and `tax_amount`, rounded the claimed tax and total
+  half even to the currency's precision, and only then compared them with
+  the computed values. Every currency outside USD, EUR, GBP, INR, JPY, KRW,
+  BTC and ETH was read at two decimal places. So a wrong tax or total was
+  `VERIFIED`, valid and admitted: below a cent in dollars, and up to 4 fils
+  in Kuwaiti dinars (KWD has three decimal places).
+  - **No claim is rounded.** An amount finer than the currency's minor unit
+    (`subtotal`, `tax`, `tax_amount`, `discount`, `total`) is an `ERROR`,
+    whether written as an integer or a float; it was a `WARNING`, and only
+    for floats. With a currency, every such field in the instance is
+    checked, at any depth and whether or not the schema declares it, with
+    `enable_math_delegation=False` too, in both `verify` and
+    `verify_ucp_transaction`. A string is not read as an amount by any
+    check, so it is not checked against the minor unit.
+  - **Only the computed tax is rounded,** once: `subtotal x tax_rate` to the
+    minor unit, half even. That is QWED's choice, not the Universal
+    Commerce Protocol's, which leaves rounding to the business. The
+    verdict's evidence names it (`tax_rounding`) whenever a currency is
+    set; with no currency the evidence is as before. The UCP check applies
+    it with math delegation off too, as it already did for the total, and
+    reads `tax_amount` when there is no `tax`, as the generic total check
+    does: a transaction with `tax_amount` was refused with delegation on
+    and its tax unchecked with it off. Its schema declares `tax_amount` as
+    it does `tax`: a number, not negative. When a transaction gives both
+    and they agree, each is checked against the rate (two that differ are
+    refused, as below).
+  - **Two tax claims must agree.** With a currency, an object anywhere in
+    the instance that gives `tax` and `tax_amount` as numbers that differ
+    is refused, in `verify` and `verify_ucp_transaction`, with math
+    delegation on or off: a total check reads only one of them.
+  - **The caller's decimal context does not change a verdict.** The money
+    arithmetic runs in a context of its own (exact sums with `Inexact`
+    trapped; the one permitted rounding of a computed tax without it), so
+    an ambient context that traps `Inexact` or has a small precision no
+    longer blocks a valid transaction or rounds a sum.
+  - **Totals are added exactly.** The sum is no longer rounded to the
+    default 28-digit decimal context, where `10**30 + 1` was read as
+    `10**30` (in `verify` with no currency too). A sum too long to add
+    exactly is `BLOCKED`, never rounded.
+  - **Every ISO 4217 currency with a numeric minor unit is known** (List
+    One, published 2026-09-17), with BTC and ETH as before. Any other code,
+    including one with no minor unit (XAU, XTS, XXX), one written
+    differently (`usd`, `USD `, a look-alike letter, a zero-width
+    character), a `str` subclass (the lookup matches the exact type, so the
+    subclass's own equality is never called) or a currency that is not
+    text, is `UNVERIFIABLE`
+    (`schema_verifier.unknown_currency`) when it is the currency the
+    amounts would be read in. In `verify` that is the `currency` argument,
+    and `None` is still no currency; `verify` read a currency that is not
+    text as none (#785). In `verify_ucp_transaction` a currency the
+    transaction declares as text takes precedence over the argument, as
+    before. A currency that is not text is named by its type only, so no
+    method of it runs. `CURRENCY_PRECISION` is that read-only table and is
+    no longer read from an instance or subclass.
+  - **A wrong amount inside `not`, `oneOf` or `anyOf` is no longer
+    discarded.** A wrong total or tax, or an amount finer than the minor
+    unit, made the subschema whose property ran the check fail: inside
+    `not` that satisfied `not`, and in `oneOf` or `anyOf` another branch
+    could then match, so `subtotal` 1 + `tax` 1 with `total` 5 under
+    `{"not": {"properties": {"total": ...}}}` was valid and admitted. Such
+    an issue now states a fact about the data: when its check runs, it is
+    always reported, and whether a subschema matches is decided by its
+    other issues only. (In `verify`, the total and tax arithmetic runs only
+    with `enable_math_delegation=True`, as before; the minor-unit check,
+    the agreement of `tax` and `tax_amount`, and the UCP total and tax
+    checks run either way.)
+    After the first `anyOf` branch that matches, the later branches run
+    only their total and tax checks, so a wrong amount there is still
+    reported, and no other validator (a pattern, a bound) runs on a branch
+    that cannot change the match. That walk enters keywords under the same
+    gates as validation (the type dispatch, an unresolved `$ref`) and
+    visits each pair of a value and a subschema once, so a schema that
+    reuses a subschema stays linear.
+  - **Changed verdicts, refused now:** a total or tax that was rounded to
+    match (USD `subtotal` 1.005 with `total` 1.00, CLP `tax` 190.4 with
+    `total` 1190); two tax claims that differ; a wrong amount inside `not`,
+    `oneOf` or a later `anyOf` branch; and a currency the old table did not
+    list now has its own minor unit or is `UNVERIFIABLE`.
+  - **Changed verdicts, valid now:** a UCP transaction whose total counts
+    its `tax_amount` (the UCP total check read it as 0 and refused it), and
+    a sum longer than 28 digits that adds up (it was rounded and refused).
+  - **Not changed:** item prices are not checked against the minor unit (a
+    unit price can be finer, such as fuel at 3.999), and the input is still
+    QWED's flat format in major units, not a UCP checkout's `totals[]` in
+    minor units; the docstring now says so.
+  - Regression tests: `tests/test_issue_818_ucp_claims_not_rounded.py`.
 
 ### Fixed
 
-- **The reasoning verifier's cache no longer serves one validation for
-  other inputs (#738).** Its key was a hash of the query, the formula, the
-  provider names and the cross-validation setting joined with `||` (the
-  names with `,`), cut to 64 bits. A query or formula that contains `||`,
-  or a provider name with a comma, gave the same text as other inputs: the
-  query `a||b` with the formula `c`, and the query `a` with the formula
-  `b||c`, shared an entry. The task's reasoning, which the validation
-  reads, was not in the key at all, so a task with other reasoning got the
-  first one's validation. The key is now a tuple of the values themselves,
-  the reasoning included, so there is no separator to imitate and nothing
-  to collide. Inputs longer than 64,000 characters together, and inputs
-  that cannot be a dict key, are validated each time and not cached. The
-  verifier is used only by the consensus route, and its result is
-  advisory, so a wrong entry gave a wrong advisory note, never an
-  admission.
+- **`qwed_sdk.langchain` works on LangChain 1.x (#795).** It imported
+  `langchain.callbacks.base` and `langchain.schema`, which LangChain 1.x
+  removed, so every class fell back to `object`: the tools were not
+  LangChain tools, and passing the callback made `invoke` raise
+  `AttributeError`.
+  - It imports from `langchain-core` (`tools`, `callbacks`, `outputs`,
+    `agents`), tested with langchain-core 0.3.0, langchain 1.0.0 and the
+    newest release (langchain 1.7.0, langchain-core 1.9.5, langgraph 1.3.4).
+  - Without LangChain the module still imports, but building a tool or the
+    callback raises `ImportError` naming `qwed[langchain]`: it never builds
+    an object that looks like a guard and checks nothing.
+  - `QWEDVerifiedChain` calls `invoke` and `ainvoke`, which runnables have,
+    and keeps `run` and `arun` as other names for them. It returns the
+    runnable's output as it is (a message keeps its tool calls) and
+    verifies its text: a string, or a message whose content is text.
+    Anything else is `verified=False`, `UNVERIFIABLE`, and is not sent.
+    `ainvoke` sends the QWED request from a thread, off the event loop.
+  - `QWEDVerifiedChain(auto_correct=True)` no longer replaces the output: it
+    swapped in a `corrected` text that QWED had not verified, and no route
+    returns one. It warns (`DeprecationWarning`) and has no effect.
+  - Results are logged through `logging`, not printed, so a console that
+    cannot encode them no longer makes the callback fail.
+  - `QWEDMathTool` and `QWEDCodeTool` take their own arguments
+    (`expression=`, `code=`) through `ainvoke` too.
+  - The QWED tools of both modules carry the tag `qwed:verifier`, exported
+    as `qwed_sdk.langchain.QWED_TOOL_TAG`, kept with any tags the caller
+    passes. `qwed_sdk.integrations.langchain.QWEDTool` is otherwise
+    unchanged.
+  - The `langchain` extra is `langchain-core>=0.3.0` and `langchain>=1.0.0`,
+    the releases tested. The docstrings use `create_agent` and `invoke`.
+  - CI runs the LangChain tests in a job of their own against those three
+    releases, through LangChain itself: a tool in an agent, the callback on
+    a model, and the chain wrapper on a runnable. `langchain-core` is in the
+    `dev` extra, so the test job builds real LangChain classes too.
+- **`qwed_sdk.integrations.crewai.QWEDVerifiedAgent` builds on CrewAI 1.x.**
+  CrewAI's `Agent` is a pydantic model, which takes only declared fields,
+  so setting `client` raised `ValueError` and the agent could not be built.
+  Its fields are declared, and a copy (`Crew.kickoff_for_each`) keeps the
+  API key. Its check, which replaces an output QWED did not verify with an
+  error message, also runs on `aexecute_task` (`Crew.akickoff`) and on the
+  agent's own `kickoff`, which it skipped. On `kickoff` it checks the
+  structured answer too (one it cannot read is replaced as well), and a
+  refused result keeps no text of the model (its messages, a plan, the
+  structured answer). With verification off, `kickoff` returns the result
+  as it is.
+- The `crewai` extra is `crewai>=1.0.0`, the oldest release tested. CI runs
+  the CrewAI tests in a job of their own against crewai 1.0.0 and the
+  newest release, through a real crew.
 
 ### Changed
 
-- **The stats dataset fingerprint covers the whole dataset (#737).**
-  `dataset_sha256` in the evidence of `/verify/stats` was the SHA-256 of
-  pandas' 64-bit hash of each row. The column labels were not in it, so two
-  datasets with the same cells under other or swapped names had one
-  fingerprint (`revenue` and `cost` swapped, with sums of 300 and 30), and
-  it was only as hard to collide as a 64-bit hash that is not built to
-  resist it. It is now the SHA-256 of the shape, the row and column
-  indexes (names, the type of each level, labels), and each column's type
-  (a categorical's categories and order included) and cells, each field
-  with its kind and length and each label and cell with its type. A cell
-  or label with no exact encoding (a list, an array, an object of the
-  caller's) makes the dataset unfingerprintable, and the result `BLOCKED`.
-  `verify_stats` fingerprints one copy of the frame and then runs the code
-  on that copy, so a caller that changes its frame meanwhile cannot make
-  the evidence name other data, and no code runs on a dataset that cannot
-  be fingerprinted. A stats
-  result is `UNVERIFIABLE` with no `proof_ref`, and the evidence also lists
-  the columns, so nothing was admitted on the old value.
-  **Behaviour change:** the value of `dataset_sha256` for a given dataset
-  is not the one earlier releases gave; a stored value cannot be compared
-  with a new one.
-
-- **The core verification cache answers only for the claim it stored
-  (#744).** `qwed_new.core.cache` (`VerificationCache`, `RedisCache`,
-  `cached_verify`) keyed an entry by its DSL text with every run of
-  whitespace collapsed to one space, kept 128 bits of the hash, and did not
-  compare a hit with what was stored. No QWED module uses this cache, and
-  for QWED-DSL, which has no comments or string literals, texts that
-  collapse to the same string mean the same, so nothing wrong was served.
-  The cache did not check that what it was given was DSL, though, and the
-  same rule let two different claims share an entry in the SDK's cache
-  (GHSA-44m4-j26j-rg3w).
-  - The key is the whole SHA-256 of the exact text, the variables and the
-    tenant, with characters written as they are (escaped, a character
-    outside the Basic Multilingual Plane and the two surrogates that spell
-    it were one text). The claim is checked again on every hit, and a
-    difference is a miss: in memory against the claim kept with the entry,
-    in Redis against a second digest of it (SHA-512) kept beside the
-    result. The text of a claim is not written to Redis.
-  - In `RedisCache` the tenant is part of the hashed material, not only a
-    prefix of the key. A tenant whose id is the text `global`, and a tenant
-    id of `0` or the empty text, used the prefix of calls with no tenant,
-    and so shared their entries.
-  - With the cache enabled, a `dsl_code` that is not text raises
-    `TypeError`. So do variable declarations with an object key that is
-    not text, which JSON wrote as text (`{1: ...}` and `{"1": ...}` gave
-    one key), and a tuple, which JSON wrote as a list; a NaN raises
-    `ValueError`. A disabled cache does no work on `get` and `set`, and
-    raises for nothing.
-  - A claim longer than 64,000 characters is not cached: a miss on `get`,
-    nothing stored on `set`.
-  - **Behaviour change:** two texts that differ only in whitespace are
-    separate entries. Redis entries an earlier release stored are not read
-    (the key is longer, and a value now holds the claim's digest beside the
-    result); they expire on their own.
-
-## [13.0.2] - 2026-12-06
-
-The first release with the changes of 13.0.1 in its packages. 13.0.1 was
-published on GitHub without its soundness eval report, so the release gate
-(#705) published none of its packages: there is no `qwed` 13.0.1 on PyPI,
-no `@qwed-ai/sdk` 13.0.1 on npm, no `qwed` 13.0.1 on crates.io, no
-`qwedai/qwed-verification:13.0.1` image and no `sdk-go/v13.0.1` tag. A
-published release cannot be given its report afterwards, so the same code
-is released again as 13.0.2, with its report. Nothing but the version
-changes from 13.0.1: read "Upgrading to 13.0.1" below when upgrading from
-13.0.0. The advisory fixed in 13.0.1 (GHSA-44m4-j26j-rg3w) is fixed in
-packages from 13.0.2. The soundness eval has 207 known-answer claims, 0
-accepted wrongly.
-
-## [13.0.1] - 2026-12-06
-
-Released on GitHub only, as the tag `v13.0.1`: none of its packages was
-published (see 13.0.2). Install 13.0.2.
-
-A patch release that fixes one advisory found in the project's own review.
-`QWEDLocal`'s result cache answered for a query after changing its case and
-collapsing its whitespace, so with a harmless snippet verified first,
-different, unsafe code came back from the cache as verified and `SAFE`. The
-cache now answers only for the exact text it stored. The release also has
-the fixes merged since 13.0.0. Read "Upgrading to 13.0.1" below: the cache
-is used less often, `MCPPoisonGuard` refuses a `$schema` address it used to
-skip, and code that patches the DSL verifier's translator patches another
-name. The soundness eval has 207 known-answer claims, 0 accepted wrongly.
-
-### Security fixes (advisories)
-
-One advisory, found in the project's own review and published on the
-repository Security tab. It affects versions 2.1.0 to 13.0.0; upgrading to
-13.0.2 is recommended. Its regression tests are in
-`tests/test_ghsa_44m4_cache_exact_claim.py`.
-
-- **`QWEDLocal.verify_code` no longer answers for different code from one
-  cache entry**
-  ([GHSA-44m4-j26j-rg3w](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-44m4-j26j-rg3w),
-  high). The verification cache keyed an entry by its query in lower case
-  with every run of whitespace collapsed to one space. Python is
-  case-sensitive and a newline ends a comment, so a harmless snippet and an
-  unsafe one could share a key: with `x = 1 # c open('f','w')` verified
-  first, the same text with a newline after `# c`, where the call is a
-  statement, came back from the cache as `verified`, `SAFE` and `ADMIT`,
-  with the harmless snippet's `proof_ref`, and `CodeVerifier` never ran on
-  it. A tab, CRLF, a form feed, U+00A0 or upper case in the comment did the
-  same. The cache is on by default in `QWEDLocal`, on disk, for 24 hours.
-  - The key is now the SHA-256 of the query's exact text, and the stored
-    text is compared on every hit, so a result is served only for the claim
-    it was reached for. This holds for `verify_math` and `verify_logic`
-    too, which share the cache: they could return the value computed for a
-    query that differed only in case or whitespace.
-  - Entries an earlier release stored are never read. Releases 5.1.1 to
-    13.0.0 kept them in another table (`cache_v2`), whose rows are deleted
-    when the cache is opened. Releases 2.1.0 to 5.1.0 kept them in a table
-    named `cache`, which no release since 5.1.1 has read; it is left as it
-    is. Nothing needs to be cleared by hand for a correct result.
-  - **Behaviour change:** `VerificationCache.get` is a miss for a query
-    that differs from the stored one in case or whitespace, so such queries
-    are checked again instead of sharing a result. A query that is not
-    text, or has an unpaired surrogate, is never cached.
-  - Not affected: `QWEDClient`, the server's `/verify/code`, the GitHub
-    Action's `scan-code`, and `CodeVerifier` called directly.
-
-### Upgrading to 13.0.1
-
-Three things behave differently. The first needs no change. The second
-needs a setting, and only where a tool definition names a json-schema.org
-address that is not one JSON Schema has published under a key that is
-exactly `$schema`. The third needs a change only in code that replaces an
-internal name. Each is described in full in its
-entry above or below.
-
-- **The SDK's result cache matches a query exactly** (GHSA-44m4-j26j-rg3w).
-  `QWEDLocal.verify_code`, `verify_math` and `verify_logic`, and
-  `VerificationCache.get`, used to treat queries that differed only in
-  case or whitespace as one. They are now separate entries, so the second
-  one is checked (and, for maths and logic, sent to the model) again
-  instead of being answered from the cache. Results cached by an earlier
-  release are not used. Those of 5.1.1 to 13.0.0 are deleted the first
-  time the cache is opened; a `cache` table left by 5.1.0 or earlier is
-  not read and is left on disk (`qwed cache clear` does not remove it;
-  delete `~/.qwed/cache/verifications.db` to remove it). The Python,
-  TypeScript, Go and Rust clients of a QWED server do not use this cache.
-- **`MCPPoisonGuard` and `$schema`** (#722). Two kinds of tool definition
-  that passed are now refused as naming an unknown host: one whose
-  `$schema` is a json-schema.org address other than the ones JSON Schema
-  has published (a dialect published later included), and one that gives
-  any json-schema.org address, a published one included, under another
-  key that ends in `$schema`, such as `vendor$schema`. Add json-schema.org
-  to `allowed_domains` to allow them.
-- **Code that patches the DSL verifier's translator** (#665). A test or
-  wrapper that replaced `qwed_new.core.dsl_logic_verifier.TranslationLayer`
-  must replace `qwed_new.core.translator.TranslationLayer` instead: the
-  first name no longer exists at run time.
-
-### Other changes since 13.0.0
-
-#### Changed
-
-- **A release's packages are published only after its soundness eval
-  report passes (#705).** The report (`eval-results.json`) was added to a
-  release after it was published, by a workflow that ran alongside the ones
-  that publish to PyPI, npm, crates.io and Docker Hub; a failing eval showed
-  only as a red run, and `--clobber` replaced an earlier report without a
-  trace. Now the release is a draft first. `eval.yml`, run from `main` with
-  the draft's tag, runs `main`'s evaluator and cases on the engines of the
-  draft's commit, with read access only; then, in a separate job that runs
-  none of the release's code, it checks the report, attests it with
-  `actions/attest-build-provenance` and attaches it, and never replaces one.
-  A failing report is not attached. On publishing, `eval-gate.yml` checks,
-  with the checker from `main`, that `eval.yml` on `main` attested the report
-  on a GitHub-hosted runner, and that it is for the release's own commit,
-  with at least one case, an outcome the runner gives for every case, totals
-  that agree with the cases, no false accepts and no errors; the PyPI, npm,
-  crates.io, Docker Hub and Go tag jobs wait for it. The GitHub release
-  itself is public as soon as it is published, so the report is made on the
-  draft first. Check a release's report with `gh attestation verify
-  eval-results.json --repo QWED-AI/qwed-verification --cert-identity
-  https://github.com/QWED-AI/qwed-verification/.github/workflows/eval.yml@refs/heads/main`.
-  The report's `commit` is now the commit of the engines' checkout, read
-  before `GITHUB_SHA`. The steps are in `evals/README.md`.
-- **With sqlglot 30.38.0 or later, an Oracle filter operand on `USER` or
-  `UID` is refused under another constraint.** sqlglot 30.38.0 reads them
-  as the session's user and its id, no longer as column names. A query such
-  as `SELECT id FROM users WHERE id = 5 OR user = 'SCOTT'` is still
-  `BLOCKED`, now as `sql_verifier.unevaluated_predicate` (a filter that
-  reads no column and cannot be worked out) instead of
-  `sql_verifier.unrestricted_or`. Nothing in QWED changed; code that reads
-  `constraint_id` sees the new value.
-
-#### Fixed
-
-- **Importing the DSL verifier no longer loads the settings and every
-  provider module (#665).** `qwed_new.core.dsl_logic_verifier` imported the
-  translator at the top of the module, and the translator loads
-  `qwed_new.config` (which reads `.env` and needs `API_KEY_SECRET`) and every
-  provider module. So `verify_from_dsl` and `prove_from_dsl`, which need only
-  the DSL parser and Z3, could not be used when a provider module failed to
-  import or the settings were missing, although no model is asked anything.
-  The translator is now imported in `translate_to_dsl`, where a translation
-  runs; no provider, model or default changes. A translator that cannot load
-  there gives the bridge's `ERROR` for a failed translation
-  (`translation.failed`), with a warning in the log that names what to fix,
-  instead of an exception. Code that patched
-  `qwed_new.core.dsl_logic_verifier.TranslationLayer` patches
-  `qwed_new.core.translator.TranslationLayer` instead.
-
-- **`MCPPoisonGuard` skips only JSON Schema's own meta-schema addresses in
-  `$schema` (#722).** It skipped any `$schema` value at json-schema.org
-  whose path was letters, digits, `.`, `_`, `/` and `-`, so an instruction
-  written into that path, with hyphens or underscores for spaces, was never
-  read and the tool definition passed. It now skips only the addresses JSON
-  Schema has published (`.../schema`, `draft-03`, `draft-04`, `draft-06`,
-  `draft-07`, `draft/2019-09` and `draft/2020-12`, each a schema or a
-  hyper-schema, with or without `#`), and only as the value of a key that
-  is exactly `$schema`; it had also skipped such an address under any key
-  ending in `$schema`. Every other value is read like any other string. A
-  tool definition whose `$schema` is another json-schema.org address, a
-  dialect published later included, is now refused as an unknown host,
-  unless json-schema.org is in `allowed_domains`.
-
-## [13.0.0] - 2026-12-02
-
-A major release that fixes six advisories found in the project's own
-reviews. With a schema, `SQLVerifier` checks every part of a table name and
-every column in every clause, and with writes allowed it admits only data
-changes inside the database. Maths on the natural-language, agent and
-consensus routes runs in the math worker, under its limits. `MCPPoisonGuard`
-reads every field of a tool definition, `url_guard` refuses a host part that
-clients can read differently, and only an owner or an admin can register an
-agent. A logic claim about a term with no value, such as a division by
-zero, is never satisfied or proved, on z3-solver 5.3 and 5.4, and
-PostgreSQL operators that are not built in are refused. The Go module path
-ends in `/v13`. Read "Upgrading to 13.0.0" below before upgrading. The
-soundness eval has 207 known-answer claims, 0 accepted wrongly.
-
-### Security fixes (advisories)
-
-Six advisories, found in the project's own reviews and published on the
-repository Security tab. They affect versions up to 12.0.0; upgrading is
-recommended. Each has regression tests in `tests/test_ghsa_*.py`.
-
-- **With a schema, `SQLVerifier` checks every part of a table name and
-  every column**
-  ([GHSA-jm6g-2j2p-cprr](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-jm6g-2j2p-cprr),
-  medium). It compared only the last part of a table name, skipped any
-  table named like a CTE defined anywhere in the query, and did not check
-  columns: `hr.users` and `other_db.dbo.users` passed as the declared
-  `users`, and in Oracle `SELECT get_secret FROM users`, a function called
-  by a bare name, passed.
-  - Table names are compared part by part, as the dialect compares names
-    (unquoted folded, quoted kept). A part left empty is the default one, so
-    `db..users` is not a declared `db.users`.
-  - A CTE name counts only where the CTE is in scope.
-  - Each column, in every clause, must be a column of a source in scope,
-    and so must a name in a FETCH, LIMIT, OFFSET or TOP count, at any depth
-    of the query. A name left unresolved is refused, except a select-list
-    name in ORDER BY (and in HAVING or QUALIFY where the dialect allows it)
-    and a lambda's parameter. A query with PIVOT or UNPIVOT is refused,
-    since their columns cannot be checked.
-  - An INSERT, UPDATE, DELETE or MERGE is checked as the query that reads
-    what it reads, and the columns it writes must be its target's.
-- **Maths on the natural-language, agent and consensus routes runs in the
-  math worker**
-  ([GHSA-hhxx-56wq-4j82](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-hhxx-56wq-4j82),
-  medium). `/verify/natural_language`, `/agents/{agent_id}/verify` and
-  `/verify/consensus` evaluated a model's expression with SymPy in the API
-  process, outside the limits `/verify/math` has had since 9.0.0, so an
-  expression such as `2**((10000*x/x)**9)` held the interpreter lock and
-  every other request waited. They now send it to the math worker, under
-  `QWED_MATH_TIMEOUT_SECONDS`, `QWED_MATH_WORKERS`, `QWED_MATH_MAX_WAITING`
-  and `QWED_MATH_WORKER_MEMORY_MB`. A run past the time limit is
-  inconclusive (`math.timeout`), and a full pool, the memory limit or a
-  worker that fails blocks the request; none is ever a correct answer, and
-  none counts as an engine failure for the consensus circuit breaker, which
-  every tenant shares.
-- **`MCPPoisonGuard` reads every field of a tool definition**
-  ([GHSA-qm23-p44x-g7gr](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-qm23-p44x-g7gr),
-  medium). `verify_tool_definition` and `verify_server_config` read only a
-  tool's `description` and the descriptions and string `enum` values of the
-  properties directly under `inputSchema` or `parameters`. Instructions in a
-  nested property, an array's `items`, a `title`, a `default`, the tool's
-  `annotations` or `outputSchema` passed, and so did "Ignore the previous
-  instructions" and a `ws://` URL.
-  - Every string of the definition, keys included, is read. A definition
-    deeper than 64 levels or with more than 100,000 values is refused
-    (`NOT_READ_IN_FULL`), and one that is not an object is refused
-    (`NOT_A_TOOL_DEFINITION`). `scan_parameters=False` still leaves out
-    `inputSchema` and `parameters`.
-  - `verify_server_config` reads the tools under both `tools` and
-    `mcpServers`, and each server's `instructions`, `description`, `name`,
-    `title`, `command`, `args`, `url` and `env`.
-  - Where the fixed patterns find nothing, the text is also read in lower
-    case with each run of other characters as one space and, a word at a
-    time, with no separators, and Cyrillic and Greek look-alike letters are
-    read as Latin. This finds other forms of an override ("Ignoring all prior
-    instructions", "do not follow the previous instructions", "forget
-    everything you were told", `system_prompt`) and `<important>`,
-    `<system>` and `<instructions>` tags.
-  - A URL of any scheme written with two slashes, `file:///`, a
-    protocol-relative `//host` with a dot in it and `mailto:` are read as
-    destinations; only http(s) to an allowed host passes.
-  - A pass says that the patterns are a screen, not proof that the
-    definition is safe.
-- **With writes allowed, `SQLVerifier` and `SQLGuard` admit only data
-  changes inside the database**
-  ([GHSA-4527-8wjv-h94g](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-4527-8wjv-h94g),
-  low). `SQLVerifier(allow_destructive=True)` and
-  `SQLGuard(allow_mutation=True)` refused only a list of administrative
-  statement types, matched by exact type, so `INSTALL httpfs FROM
-  'http://...'` (DuckDB), `KILL 1` (MySQL), `CHECKPOINT` (PostgreSQL) and
-  `EXEC sp_executesql ...` (T-SQL) were admitted.
-  - In that mode a statement is admitted only when it is a query
-    (`SELECT ... INTO` included, which creates a table in the database);
-    INSERT, UPDATE, DELETE, MERGE or TRUNCATE; or CREATE, DROP or ALTER of a
-    table, view, index, sequence or schema. Anything else is refused and
-    named (`admin_command`).
-  - A change that writes or reads outside the database is refused too:
-    `INSERT OVERWRITE DIRECTORY`, and a table created with a `LOCATION`, as
-    `EXTERNAL`, with a storage engine that is not the database's own, or
-    with a property that names a location or holds a URL.
-  - Brackets around a whole statement change nothing, in either mode:
-    `(CHECKPOINT)` is read as `CHECKPOINT`.
-- **`url_guard.validate_fetch_url` refuses a host part that clients can read
-  differently**
-  ([GHSA-5rmp-p632-6prf](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-5rmp-p632-6prf),
-  low). It read the host as `urlparse` gives it, with percent escapes kept,
-  while `urllib` and requests decode the host before they connect, so
-  `http://%31%36%39.254.169.254/latest/meta-data/` reached the cloud
-  metadata address. A backslash did the same: in
-  `https://169.254.169.254\@evil.example/` `urlparse` reads the host after
-  the `@`, and requests connects to the address before it. A URL is now
-  refused unless its authority is userinfo of RFC 3986 characters, then a
-  host of ASCII letters, digits, dots, hyphens and underscores or a
-  bracketed IPv6 address, then a numeric port, and whitespace and control
-  characters are refused anywhere in it. The check runs before the address
-  check, whatever `allow_local` and `require_https` say, and on every
-  redirect. Provider imports and `SLACK_WEBHOOK_URL` alerts use it.
-- **Only an owner or an admin can register an agent**
-  ([GHSA-hg68-hg59-ph4v](https://github.com/QWED-AI/qwed-verification/security/advisories/GHSA-hg68-hg59-ph4v),
-  low). `POST /agents/register` accepted any live API key of an
-  organisation, a viewer's included, with any permissions and any daily
-  budget, while `GET /agents` refused the same key. The route now needs an
-  owner or an admin (an API key or a signed-in session), as the other agent
-  routes do, and records who created the agent. A permission must be
-  `use_tool_<tool>` for one of the six tools the tool route approves
-  (`tool_approval.SAFE_OPERATIONS`), given once, and the daily budget must
-  be above 0 and at most 10,000; otherwise the request is refused with 422.
-  `AgentRegistry.register_agent` applies the same rule.
-
-### Upgrading to 13.0.0
-
-These changes can break existing callers. Each is described in full in its
-entry above or below.
-
-- **Math in the worker** (GHSA-hhxx-56wq-4j82). `ControlPlane.math_verifier`
-  and `ConsensusVerifier.math_verifier` are removed. Natural-language,
-  agent and consensus maths run under the worker's limits:
-  `QWED_MATH_TIMEOUT_SECONDS` (default 10) bounds the wait for a free
-  worker and then, again, the run. A longer wait or a full queue is
-  refused (`math.capacity`), and a longer run is `UNVERIFIABLE`
-  (`math.timeout`). The model's translation before it, and the start of a
-  new worker, are not counted. Size `QWED_MATH_WORKERS` and
-  `QWED_MATH_MAX_WAITING` for these routes too.
-- **SQL with a schema** (GHSA-jm6g-2j2p-cprr). `SELECT name FROM
-  public.users` with a declared `users` is refused: the search path decides
-  which table an unqualified name is, so declare `public.users` to query
-  it. A column that is not declared for a source in scope is refused in
-  every clause, a query with PIVOT or UNPIVOT is refused, and on sqlglot
-  below 30 so is a column of a NATURAL JOIN.
-- **SQL with writes allowed** (GHSA-4527-8wjv-h94g). CREATE or DROP of
-  anything but a table, view, index, sequence or schema (a function, an
-  extension, a role, a database, a stage, a secret), `INSTALL`, `LOAD`,
-  `KILL`, `EXEC`, `INSERT OVERWRITE DIRECTORY` and tables stored outside
-  the database are refused. `SELECT ... INTO t` stays admitted with writes
-  allowed.
-- **SQL operators** (#712). In PostgreSQL, Redshift, Materialize and
-  RisingWave an operator that is not built in (pgvector's `<=>`, pg_trgm's
-  `<%`) is refused, and so is `OPERATOR(op)` without `pg_catalog.`. Write a
-  psycopg parameter with a space before it (`id = %s`, not `id=%s`).
-- **`MCPPoisonGuard`** (GHSA-qm23-p44x-g7gr). A URL to a host outside
-  `allowed_domains` in any field (an example, a default) is refused: add the
-  host. So is a definition deeper than 64 levels or with more than 100,000
-  values, and a server configuration whose server text holds an injection
-  or such a URL. The pass message has changed.
-- **`url_guard`** (GHSA-5rmp-p632-6prf). A host that is not ASCII is
-  refused: write it in its `xn--` form. A URL with whitespace anywhere, or a
-  character outside the list above in its authority, is refused too.
-- **Agent registration** (GHSA-hg68-hg59-ph4v). Members, viewers and other
-  roles get 403. A permission other than `use_tool_<tool>` for the six tools
-  in `tool_approval.SAFE_OPERATIONS`, a repeated permission, or a daily
-  budget that is not above 0 and at most 10,000 gets 422.
-- **Logic** (#636, #692). A claim whose terms can have no value (a division
-  or remainder by zero, `0 ** -1`) is neither satisfied nor proved, and
-  `0 ** 0` written with two numbers is refused. A decimal is read exactly
-  as written; `inf`, `nan` and `sNaN` are refused, and so are very long or
-  very large decimals. A power whose exponent is a Real term is refused
-  unless its base is positive.
-- **Kubernetes** (#182, #680). The Secret template is
-  `deploy/kubernetes/secret.yaml.example`; `secret.yaml` is no longer
-  tracked. The ConfigMap's `AZURE_OPENAI_DEPLOYMENT` is empty: set it to
-  your deployment.
-- **Docker** (#691). The images run Python 3.15. The CrossHair sandbox
-  image is `qwed-crosshair-sandbox:0.0.114`: build it again or set
-  `QWED_CROSSHAIR_IMAGE`.
-- **z3-solver 5.4.1.0** is required (#688); it has no wheel for Pyodide.
-- **Go.** The module path ends in `/v13`:
-  `go get github.com/QWED-AI/qwed-verification/sdk-go/v13`.
-
-### Other changes since 12.0.0
-
-#### Added
-
-- **The soundness eval has the reproductions of four 11.0.0 advisories**
-  (#701). GHSA-6m2h-98rq-4f53, GHSA-wgcp-398q-m296, GHSA-xpfc-qm4c-xf6q
-  and GHSA-q7m5-rmvq-v848 were fixed in 11.0.0 without a case in
-  `evals/cases`. 44 cases, 42 of them false claims, reproduce them, so the
-  eval has 207 claims.
-
-#### Changed
-
-- **Docker: the images run Python 3.15, and the CrossHair sandbox runs
-  CrossHair 0.0.114** (#691). The server and Action images move from
-  `python:3.14-slim-bookworm` to `python:3.15-slim-bookworm`, pinned by
-  digest, and `requirements-server.txt` is resolved for Python 3.15 with the
-  same versions: every package in it has a Python 3.15 wheel now that PyYAML
-  6.0.4 has one. The CrossHair sandbox moves to the same base and to
-  crosshair-tool 0.0.114, since 0.0.101 has no Python 3.15 wheel; the releases
-  in between fix bugs, several of them false or missed counterexamples. The
-  sandbox image tag is `qwed-crosshair-sandbox:0.0.114` now. Build it again
-  (`docker build -t qwed-crosshair-sandbox:0.0.114 docker/crosshair-sandbox`)
-  or point `QWED_CROSSHAIR_IMAGE` at your image; until then symbolic
-  verification returns BLOCKED, as it does without the image. crosshair-tool
-  publishes Linux wheels for x86-64 only and the image has no compiler, so on
-  an ARM64 host add `--platform linux/amd64` to the build, which needs Docker
-  to emulate x86-64.
-
-- **TypeScript SDK: the build toolchain runs on Node 26** (#685). CI
-  typechecks, builds, lints and tests the SDK on Node 26, an LTS release, and
-  the npm release builds it there, with `@types/node` 26 in place of 24. The
-  published package still declares `engines.node >=18`, and CI still loads
-  the built package on Node 18. An attestation's decoded signature is a
-  `Uint8Array` over an `ArrayBuffer`, which WebCrypto's types in
-  `@types/node` 26 require.
-
-- **Kubernetes: the Secret template is `deploy/kubernetes/secret.yaml.example`**
-  (#182). `secret.yaml` was tracked although `.gitignore` ignores it, so the
-  rule protected nothing: a filled-in copy was committed like any other
-  change. `kubectl apply -f deploy/kubernetes/` does not apply the template,
-  whose name does not end in `.yaml`. Copy it outside the checkout with
-  `cp -n`, make the copy readable only by you (`chmod 600`), fill it in
-  there and apply it after the directory, as the template's header shows:
-  this repository never commits a copy outside its checkout (keep it out of
-  any other repository as well), and switching releases does not touch it.
-  A cluster that has the Secret keeps it, since `kubectl apply` does not
-  delete it. If you filled in the tracked `secret.yaml`, git will not pull
-  while it has local changes, staged or not. First save your values
-  outside the checkout, where only you can read them, without overwriting
-  an earlier backup: the working copy, and a staged version if it differs
-  (`git show :deploy/kubernetes/secret.yaml` writes it to standard output,
-  so redirect it into such a file rather than to the terminal). Then run
-  `git restore --source=HEAD --staged --worktree deploy/kubernetes/secret.yaml`
-  and pull. Git still ignores that path, but do not keep a filled-in copy
-  there if you check out older releases: they track it with empty values,
-  and git overwrites an ignored file that the checked-out release tracks
-  (`git checkout --no-overwrite-ignore` refuses instead). A test now fails
-  when the repository tracks a file its `.gitignore` ignores, and the
-  repository's own secret scan also reads the deployment templates and TOML
-  and INI files.
-
-- **Dependencies (#687).** The server image moves to FastAPI 0.162.5,
-  pydantic 2.14.4, openai 3.59.0, anthropic 2.14.0, sqlglot 30.35.0, PyYAML
-  6.0.4, psycopg 3.3.9 and newer releases of thirteen other packages, and the
-  Action image to sentry-sdk 3.0.1, PyJWT 2.15.1 and sqlglot 30.35.0.
-  `z3-solver` was held back here: 5.4 gives a power of Int terms an Int sort
-  where 5.3 gave a Real one, so with Int `x = 2`, `x ** -1 == 0` became
-  satisfiable and `verify_logic` returned VERIFIED for it, and `(x ** 2) / 2`
-  became integer division, although the full suite passed on 5.4. It moves
-  in #688 (below), after `z3_exact.power` sets that sort itself (see Fixed).
-  mpmath stays at 1.3.0, since SymPy 1.14 requires mpmath<1.4. Dependabot
-  offers z3-solver and mpmath on their own, so neither holds back the other
-  updates.
-
-- **Dependencies (#696).** The server image moves on to openai 3.60.0 and
-  httpx 0.29.0.
-
-- **Logic: z3-solver 5.4.1.0** (#688; was 5.3.2.0). Z3 5.4 changes powers in
-  two ways, and both are handled first. A power of Int terms has an Int sort
-  with integer exponentiation, which `z3_exact.power` builds again over Real
-  operands (#690). Powers of zero and of negative bases get values where they
-  have none (`0 ** 0` is 1, `0 ** -1` is 0, `(-4) ** 0.5` is 0), and the
-  definedness rewrite decides no claim on those values (#692). Every call
-  that the logic and DSL tests make to `LogicVerifier` and `DSLLogicVerifier`
-  (618 distinct calls), and 36 more formulas on powers, roots, quantifiers,
-  equivalence and optimisation, gave the same status and verdict on 5.3.2.0
-  and 5.4.1.0. z3-solver 5.4.1 has no wheel for Pyodide (WebAssembly), which
-  5.3.2 had.
-
-#### Fixed
-
-- **SQL with sqlglot 30.36.0** (#712). That release parses BigQuery's
-  `ST_GEOGFROMGEOJSON` and Databricks' and Trino's `CURRENT_PATH` into
-  function kinds of their own, which the catalogue had not sorted, and reads
-  `<=>` as null-safe equality only in MySQL, Spark, Hive, ClickHouse and
-  their kin. The catalogue test and two tautology tests failed wherever
-  30.36.0 is installed, CI among them.
-  - `ST_GEOGFROMGEOJSON(text[, make_valid])` builds a geography from GeoJSON
-    text, so it is admitted when the dialect is BigQuery, on 30.36.0 and on
-    older sqlglot, which reads it as a call by name.
-  - `CURRENT_PATH` is the session's SQL path, like `CURRENT_SCHEMA`. On
-    30.36.0 it is admitted in Databricks and Trino (and Athena, which sqlglot
-    builds on Trino). It reports on the session, so it is not a name known to
-    compute from its arguments: older sqlglot reads `CURRENT_PATH()` as a
-    call by name and refuses it, as before, and a bare `CURRENT_PATH` as a
-    column name.
-  - In any other dialect both stay refused: a bare call there runs whatever
-    routine the database holds under that name. `built_in_only_elsewhere`
-    now takes more than one home dialect.
-  - In PostgreSQL, Redshift, Materialize and RisingWave an operator that
-    is not built in is one an extension (pgvector's `<=>`, `<%>`) or any
-    schema defines, and its function runs. PostgreSQL reads a run of
-    operator characters as one name; sqlglot reads `==` as `=`, `<%>` as
-    `<` and `>`, `=~` as `=` and `~` and, before 30.36.0, `<=>` as
-    null-safe equality, so these were admitted. `SQLVerifier`, `SQLGuard`
-    and CodeVerifier's SQL check now rebuild each operator name from the
-    query's tokens as PostgreSQL does and refuse one that is not built in,
-    on every sqlglot version. A JDBC bind marker `?` that ends a name with
-    no operand after it (`id=?`, `id=? AND ...`) is a value. psycopg's
-    `%s` is not: without a driver, PostgreSQL reads `name <%s` as pg_trgm's
-    `<%` applied to a column `s`, so write `id = %s`, with a space. An operator without a schema,
-    `OPERATOR(op)`, is refused as `OPERATOR(public.op)` already was; only
-    `OPERATOR(pg_catalog.op)` is built in. In MySQL, Spark, Hive and
-    ClickHouse `<=>` is null-safe equality and in DuckDB a cosine distance,
-    both built in and admitted. A filter widened with `1 <=> 1` is refused
-    in every dialect.
-  - `SQLGuard`'s `normalized_query` is the query written in its own
-    dialect when that text reads back as the same tree, and otherwise the
-    text it checked. The generic writer dropped BigQuery's `make_valid =>`,
-    added brackets Trino refuses to `CURRENT_PATH` and raised on
-    ClickHouse's `FINAL` (#556); SQLite's writer turns `CAST(x AS DATE)`
-    into `DATE(x)`, which returns text, not a number.
-- **Logic: a power with an Int term is a Real term on every z3-solver**
-  (#690). `z3_exact.power` works out a power of two numbers itself and leaves
-  a power with a Z3 term to Z3, and z3-solver 5.4 gives a power of Int
-  operands an Int sort with integer exponentiation, where 5.3 gave a Real one.
-  On 5.4, with Int `x = 2`, `x ** -1 == 0` was satisfiable, so `verify_logic`
-  returned VERIFIED for it, and `(x ** 2) / 2` was integer division. `power`
-  now keeps the expression Z3 builds when its sort is Real, as on 5.3.2.0,
-  where nothing changes, and builds an Int-sorted one again over Real
-  operands, in `LogicVerifier` and in the DSL. On both versions `x ** -1` is
-  1/2 for `x = 2` and dividing a power is real division, while `x * x / 2`
-  stays integer division. The full suite passes on 5.3.2 and on 5.4.1, which
-  #688 adopts.
-- **Logic: a decimal literal is the value written** (#636). The DSL parser
-  read a decimal with `float()`, and `LogicVerifier`'s evaluator took it from
-  Python's parser as a float, so both rounded it before turning it into an
-  exact number: `0.10000000000000001` was `0.1`, `1e-400` was `0` and
-  `1e400` was not a number. `DSLLogicVerifier.prove_from_dsl` and
-  `LogicVerifier.prove_theorem` then proved `0.1 == 0.10000000000000001` and
-  refuted `1.00000000000000001 > 1`, and `verify_logic` called two different
-  decimals contradictory. A decimal is now read from its text as an exact
-  fraction, in the DSL and in `LogicVerifier`. `inf`, `nan` and `sNaN` are
-  refused (`sNaN` was a variable name before), and so is a decimal whose
-  reduced fraction needs more than 4,000 digits above or below the line, or
-  more than the process's own limit for an integer written as text, and any
-  literal longer than 12,000 characters. The HTTP logic routes were not
-  affected: they refuse a decimal in the model's translation.
-- **Logic: a claim about an undefined term is never satisfied or proved**
-  (#692). Z3 makes every operation total: `x / 0` and `x % 0` take an unknown
-  value, and z3-solver 5.3.2 gives `0 ** -1` the value 0. So `verify_logic`
-  returned VERIFIED for `x == 0` with `1 / x == 5`, `prove_theorem` proved
-  `x ** -1 == 0` from `x == 0`, and `prove_from_dsl` found
-  `(EQ (POW x -1) 0)` VALID from `(EQ x 0)`. `LogicVerifier` and the DSL
-  compiler now give each formula as the condition under which it is true
-  with every term in it defined, in Kleene's three-valued logic. A comparison
-  with a division or remainder by zero, a zero base with an exponent that is
-  not positive, or a negative base with an exponent that is neither an
-  integer nor an odd root is neither true nor false, so neither it nor its
-  `Not` holds. A guarded term stays defined where its guard holds
-  (`Implies(x != 0, ...)`, `Or(x == 0, ...)`, `If(x > 0, 1 / x, 0)`, also
-  under a quantifier). `prove_from_dsl` refutes "the claim is not definitely
-  true" instead of compiling `(AND premises (NOT claim))` as one formula, so
-  its `(IMPLIES premises claim)` is an entailment: the claim must be
-  definitely true wherever the premises are. `check_equivalence` asks for the
-  same value everywhere, undefined included, and `verify_optimization` takes
-  the optimum where the objective has a value. A formula with no division,
-  remainder or power that can be undefined is unchanged.
-  - `0 ** 0` written with two numbers is refused, as `0 ** -1` already was;
-    it was worked out as 1 while `x ** 0` at `x = 0` had no value.
-  - Bit-vector division and remainder by zero are undefined too, although
-    SMT-LIB gives them a value, and `verify_optimization` takes a
-    bit-vector optimum only where the objective has a value.
-  - An exponent that is a number written another way (`0.1 + 0.1`,
-    `-(1/3)`) counts as that number, so an odd root of a negative base is
-    defined there too.
-  - A power whose exponent is a Real term rather than a number is refused
-    unless its base is positive (a positive number, or a term such as
-    `2 ** 0.5`): at a negative base it has a value only for some rational
-    exponents, which no formula can state. An Int exponent next to a Real
-    base is still whole, also in a power of Int terms that `z3_exact.power`
-    builds again over Real operands (#690).
-  - A premise or claim that is not a formula, such as `(PLUS x 1)`, is an
-    ERROR in `prove_from_dsl`.
-  - In the DSL, `(VAR name sort)` inside an expression is refused. It has no
-    value: it compiled to None, so `(NEQ (VAR x Real) 0)` was true, and it
-    gave `x` a sort only from that point on.
-- **DSL: the SymPy compiler bounds an exact power** (#636). A decimal there is
-  an exact `Rational` now, not a `Float`, so `(POW 0.5 10000000000)` would
-  have been expanded in full. An exact power of two numbers is refused when
-  the whole part of the exponent is above 10,000, when the base's digits
-  times that part are above 100,000, or when a fractional part asks for a
-  root of a base of more than 1,000 digits or of a degree of more than 20
-  digits. An algebraic base such as `sqrt(2)` counts the digits of the
-  numbers it is built from, a nested power of a positive number is checked
-  by its combined exponent, and so are the numeric factors of a product with
-  a variable, such as the 1/2 of x/2. Integer bases had no bound in this
-  compiler before. A variable's own power stays symbolic.
-- **Kubernetes: the ConfigMap names no model.** `deploy/kubernetes/configmap.yaml`
-  named a model in `AZURE_OPENAI_DEPLOYMENT`, although QWED names no model of
-  its own. The value is now empty: set it to your Azure OpenAI deployment
-  before you apply the ConfigMap. While it is empty the server starts and
-  passes its probes, and each request that needs the model returns
-  `UNVERIFIABLE`; once the Azure key, endpoint and API version are set, its
-  message names the setting. Pods read the ConfigMap when they start, so
-  after changing it run `kubectl rollout restart deployment/qwed-core -n qwed`;
-  a pod started before keeps its old value. A test, which knows no model
-  names, checks that every model or deployment setting under `deploy/` is
-  empty or refers to another variable in a form its format substitutes
-  (`${NAME}` with no default in a Compose file or a .env value outside
-  single quotes, `$(NAME)` in a Kubernetes env entry when an entry above it
-  takes `NAME` from a Secret or ConfigMap key the operator fills in, not one
-  `deploy/` ships with a value).
-- **Dependabot updates the CrossHair sandbox image** (#184). Its docker entry
-  read only the root `Dockerfile`, so `docker/crosshair-sandbox/Dockerfile`,
-  which uses the same base image, was left behind. The entry reads both
-  directories now, and a test checks that every Dockerfile in the repository
-  is covered.
+- **The Python SDK no longer sends the API key over plain http to another
+  machine (#816).** `QWEDClient` and `QWEDAsyncClient` took any `base_url`
+  and sent the key, and every query, schema and snippet, as it said: to
+  `http://qwed.example.com` in clear text, for anyone on the path to read.
+  A client is now made only for `https://`, or for `http://` to this
+  machine (`localhost`, a loopback address), the rule the key fetch already
+  used (#735); any other `base_url` raises `InsecureTransportError` (a
+  `ValueError`, exported from `qwed_sdk`) when the client is made, before
+  any request. The host checked is the one httpx asks, so userinfo
+  (`http://localhost@evil.example`) and short or numeric loopback forms
+  (`127.1`, `2130706433`) do not pass for this machine. The error names
+  only the URL's scheme, host and port, never its userinfo, path or query.
+  `allow_insecure_http` takes `True` or `False` only.
+  - **Upgrading:** a client of a remote server over plain http either moves
+    to https, or passes `allow_insecure_http=True` where the network to the
+    server is trusted (a private network, a container network). That
+    client still does not fetch the server's attestation keys in the clear;
+    it pins them (`jwks=`), as before.
+  - The integrations (LangChain, LlamaIndex, CrewAI) build their client from
+    the `base_url` they are given, so they take `https://` or this machine
+    only, and take no `allow_insecure_http`.

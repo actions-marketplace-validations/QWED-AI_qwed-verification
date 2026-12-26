@@ -154,7 +154,8 @@ def _sql(query=SQL, schema_ddl=DDL, dialect=None):
 
 VERDICTS = {
     "maths": _math,
-    "maths with a context": lambda: _math("2 + 2 = 4", {"domain": "real"}),
+    # No context and an empty one are the same: none (#783).
+    "maths with an empty context": lambda: ("math", "2 + 2 = 4", {"context": {}}, _math()[3]),
     "maths with symbols": lambda: _math("(x + 1)**2 = x**2 + 2*x + 1"),
     "code": _code,
     "code with its language": lambda: _code(language="python"),
@@ -353,9 +354,9 @@ def _wrong_inputs():
     code = _code()
     sql = _sql()
     postgres = _sql(dialect="postgres")
-    # The context plays no part in an identity's verdict (only in the value
-    # of an expression with no "=", which is never VERIFIED), so there is no
-    # wrong context to try: only one of the wrong form.
+    # No context is applied to an identity (only to an expression with no
+    # "=", which is never VERIFIED), so one that holds anything is refused
+    # (#783), as is one of the wrong form.
     math = _math()
     return {
         "SQL with no inputs": (sql, None, INPUTS_INVALID),
@@ -377,6 +378,8 @@ def _wrong_inputs():
         "code with SQL's input": (code, {"schema_ddl": DDL}, INPUTS_INVALID),
         "maths with a context that is not an object": (math, {"context": [["x", 2]]}, INPUTS_INVALID),
         "maths with an unknown input": (math, {"context": {}, "variables": {"x": 2}}, INPUTS_INVALID),
+        "maths with a context it does not apply": (math, {"context": {"domain": "real"}}, INPUTS_INVALID),
+        "maths with an assumption": (math, {"context": {"assume": "x > 0"}}, INPUTS_INVALID),
         "maths with code's input": (math, {"language": "python"}, INPUTS_INVALID),
     }
 
@@ -389,6 +392,7 @@ WRONG_INPUT_NAMES = [
     "code with a language that is not text", "code with an unknown input", "code with a key that differs in case",
     "code with a key with a trailing space", "code with SQL's input",
     "maths with a context that is not an object", "maths with an unknown input", "maths with code's input",
+    "maths with a context it does not apply", "maths with an assumption",
 ]
 
 
@@ -767,7 +771,12 @@ def test_the_routes_body_is_capped_with_room_for_the_diagnostic_and_its_token(cl
 # ---------------------------------------------------------------------------
 
 _SCHEMAS = st.sampled_from([DDL, DDL.lower(), "CREATE TABLE users (id INT);", "CREATE TABLE t (id INT);", "", " "])
-_DIALECTS = st.sampled_from(["sqlite", "postgres", "mysql", "SQLITE", "sqlite ", "", "nosuch"])
+_DIALECTS = st.sampled_from([
+    "sqlite", "postgres", "mysql", "SQLITE", "sqlite ", "", "nosuch",
+    # #556: spellings of a name, and what only looks like one.
+    " SQLite\n", "postgresql", "PostgreSQL", "pg", "sqlite\u00a0", "\u0455qlite", "sql\u200bite", "duc\u212adb",
+    "sqlite, normalization_strategy=lowercase",
+])
 _INPUTS = st.dictionaries(
     st.sampled_from(["schema_ddl", "dialect", "language", "context", "Schema_ddl", "schema_ddl "]),
     st.one_of(_SCHEMAS, _DIALECTS, st.none(), st.integers(0, 1), st.just({})),
@@ -815,7 +824,7 @@ def test_the_clients_send_engine_inputs_only_when_given(monkeypatch):
     from qwed_sdk import QWEDAsyncClient, QWEDClient
 
     sent = []
-    sync = QWEDClient(api_key="k", base_url="http://qwed.test")
+    sync = QWEDClient(api_key="k", base_url="http://qwed.test", allow_insecure_http=True)
     monkeypatch.setattr(sync, "_request", lambda method, endpoint, **kwargs: sent.append(kwargs["json"]) or {})
     sync.create_verification_context_from_diagnostic({"status": "VERIFIED"}, query=SQL, verifier="sql")
     sync.create_verification_context_from_diagnostic(
@@ -827,7 +836,7 @@ def test_the_clients_send_engine_inputs_only_when_given(monkeypatch):
         return {}
 
     async def run():
-        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test")
+        client = QWEDAsyncClient(api_key="k", base_url="http://qwed.test", allow_insecure_http=True)
         monkeypatch.setattr(client, "_request", record)
         await client.create_verification_context_from_diagnostic({"status": "VERIFIED"}, query=SQL, verifier="sql")
         await client.create_verification_context_from_diagnostic(

@@ -30,9 +30,50 @@ Example:
 """
 
 from typing import Optional, Dict, Any, List
+import builtins
+import json
+import logging
+import contextlib
 import os
+import sys
 from dataclasses import dataclass
-import operator
+
+logger = logging.getLogger(__name__)
+
+def _log_dropped(message: str, exc: object) -> None:
+    """Note a dropped status line; a handler that cannot write loses the note.
+
+    A log handler whose stream is gone raises when it writes, and that must not
+    turn a console problem into a failed verify_* call (#651).
+    """
+    with contextlib.suppress(Exception):
+        logger.debug(message, exc)
+
+def _status(*args: object) -> None:
+    """Write a status line; a console that cannot show it loses the line, not the call.
+
+    A Windows console, or a redirected stream under cp1252, cannot write the
+    status emoji. A closed pipe cannot be written to at all, and an unknown
+    encoding name cannot encode. The line is written again with the characters
+    the stream cannot take replaced, and dropped when even that fails, so
+    console output never raises out of a verify_* call (#651). Nothing here
+    takes the name of the builtin.
+    """
+    try:
+        builtins.print(*args)
+        return
+    except UnicodeEncodeError as exc:
+        _log_dropped("status line has characters the console cannot show: %s", exc)
+    except (OSError, ValueError, LookupError) as exc:
+        _log_dropped("status line dropped, the console took nothing: %s", exc)
+        return
+    encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+    text = " ".join(str(arg) for arg in args)
+    try:
+        builtins.print(text.encode(encoding, "replace").decode(encoding, "replace"))
+    except (OSError, ValueError, LookupError) as exc:
+        _log_dropped("status line dropped after replacement: %s", exc)
+
 
 # QWED Branding Colors
 try:
@@ -86,469 +127,64 @@ try:
 except ImportError:
     Solver = None
 
-try:
-    # Hardened SymPy entry point for untrusted input (character allow-list,
-    # AST allow-list, builtins stripped, cost-bounded). qwed_new ships in
-    # the wheel alongside the SDK; a standalone SDK without it fails
-    # closed at every call site that needs safe parsing.
-    from qwed_new.core.safe_parser import safe_parse_expr
-except ImportError:
-    safe_parse_expr = None
+
+def _engine_timeout(seconds: Any) -> float:
+    """The time limit for an engine; one that is no limit is refused."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= 3600:
+        raise ValueError("engine_timeout must be a number of seconds above 0 and at most 3600")
+    return float(seconds)
 
 
+def _version_of(module: Any) -> Any:
+    """A module's version: its ``__version__``, or what its
+    ``get_version_string()`` returns (z3 has only that)."""
+    version = getattr(module, "__version__", None)
+    if version is None and callable(getattr(module, "get_version_string", None)):
+        version = module.get_version_string()
+    return version
 
 
-# Validators
-import ast
+def _cache_environment(*libraries: str) -> Optional[str]:
+    """What an answer depends on besides the query and the policy constants
+    below (#782): the Python that ran the check and its platform, the installed ``qwed_sdk``
+    and ``qwed_new``, and each of *libraries* (the engine's own). It goes
+    into the cache key, so an answer cached under one of them is a miss
+    under another: after an upgrade or a downgrade nothing cached is read,
+    with no constant to bump by hand, and a cached ``proof_ref`` is always
+    in the encoding the installed release computes.
 
-
-class UnsafeExpressionError(ValueError):
-    """Raised when an expression fails AST safety validation."""
-
-
-class InvalidExpressionSyntaxError(UnsafeExpressionError):
-    """Raised when an expression is not valid Python syntax."""
-
-
-class DisallowedExpressionError(UnsafeExpressionError):
-    """Raised when an expression contains disallowed AST nodes."""
-
-
-def _verify_expr_with_code_guard(expr_str: str) -> None:
-    """Run CodeGuard on an expression when the full package is available."""
-    try:
-        from qwed_new.guards.code_guard import CodeGuard
-    except ImportError:
-        # The standalone SDK can still rely on AST validation if qwed_new is absent.
-        return
-
-    guard = CodeGuard()
-    result = guard.verify_safety(expr_str, language="python")
-    if not result.get("verified"):
-        raise ValueError(f"Code blocked: {result.get('violations', [])}")
-
-
-_BINARY_OPERATORS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-
-_UNARY_OPERATORS = {
-    ast.USub: operator.neg,
-}
-
-_MISSING_LITERAL = object()
-
-
-def _evaluate_literal_node(node: ast.AST):
-    """Evaluate a literal AST node."""
-    if isinstance(node, ast.Constant):
-        return node.value
-    return _MISSING_LITERAL
-
-
-def _evaluate_name_node(node: ast.Name, namespace: dict):
-    """Resolve a named symbol from the restricted namespace."""
-    if node.id not in namespace:
-        raise DisallowedExpressionError(f"Unknown symbol: {node.id}")
-    return namespace[node.id]
-
-
-def _evaluate_call_node(node: ast.Call, namespace: dict):
-    """Evaluate a validated call expression."""
-    func = _evaluate_validated_ast(node.func, namespace)
-    args = [_evaluate_validated_ast(arg, namespace) for arg in node.args]
-    kwargs = {}
-    for keyword in node.keywords:
-        if keyword.arg is None:
-            raise DisallowedExpressionError("Keyword unpacking is not allowed")
-        kwargs[keyword.arg] = _evaluate_validated_ast(keyword.value, namespace)
-    return func(*args, **kwargs)
-
-
-def _evaluate_binop_node(node: ast.BinOp, namespace: dict):
-    """Evaluate a validated binary operation."""
-    op_type = type(node.op)
-    if op_type not in _BINARY_OPERATORS:
-        raise DisallowedExpressionError(f"Unsupported operator: {op_type.__name__}")
-    return _BINARY_OPERATORS[op_type](
-        _evaluate_validated_ast(node.left, namespace),
-        _evaluate_validated_ast(node.right, namespace),
-    )
-
-
-def _evaluate_unary_node(node: ast.UnaryOp, namespace: dict):
-    """Evaluate a validated unary operation."""
-    op_type = type(node.op)
-    if op_type not in _UNARY_OPERATORS:
-        raise DisallowedExpressionError(f"Unsupported unary operator: {op_type.__name__}")
-    return _UNARY_OPERATORS[op_type](_evaluate_validated_ast(node.operand, namespace))
-
-
-def _coerce_sympy_literal_value(value):
-    """Convert numeric literals to SymPy-native values when available."""
-    if sympy is None:
-        return value
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return sympy.Integer(value)
-    if isinstance(value, float):
-        return sympy.Float(str(value))
-    return value
-
-
-def _evaluate_sympy_literal_node(node: ast.AST):
-    """Evaluate a literal node for the SymPy-specific evaluator."""
-    literal_value = _evaluate_literal_node(node)
-    if literal_value is _MISSING_LITERAL:
-        return _MISSING_LITERAL
-    return _coerce_sympy_literal_value(literal_value)
-
-
-def _evaluate_sympy_call_node(node: ast.Call, namespace: dict):
-    """Evaluate a validated SymPy call expression."""
-    func = _evaluate_sympy_ast(node.func, namespace)
-    args = [_evaluate_sympy_ast(arg, namespace) for arg in node.args]
-    kwargs = {}
-    for keyword in node.keywords:
-        if keyword.arg is None:
-            raise DisallowedExpressionError("Keyword unpacking is not allowed")
-        kwargs[keyword.arg] = _evaluate_sympy_ast(keyword.value, namespace)
-    return func(*args, **kwargs)
-
-
-def _evaluate_sympy_binop_node(node: ast.BinOp, namespace: dict):
-    """Evaluate a validated SymPy binary operation."""
-    op_type = type(node.op)
-    if op_type not in _BINARY_OPERATORS:
-        raise DisallowedExpressionError(f"Unsupported operator: {op_type.__name__}")
-    return _BINARY_OPERATORS[op_type](
-        _evaluate_sympy_ast(node.left, namespace),
-        _evaluate_sympy_ast(node.right, namespace),
-    )
-
-
-def _evaluate_sympy_unary_node(node: ast.UnaryOp, namespace: dict):
-    """Evaluate a validated SymPy unary operation."""
-    op_type = type(node.op)
-    if op_type not in _UNARY_OPERATORS:
-        raise DisallowedExpressionError(f"Unsupported unary operator: {op_type.__name__}")
-    return _UNARY_OPERATORS[op_type](_evaluate_sympy_ast(node.operand, namespace))
-
-
-def _evaluate_sympy_ast(node: ast.AST, namespace: dict):
-    """Evaluate an already-validated SymPy AST using exact arithmetic."""
-    if isinstance(node, ast.Expression):
-        return _evaluate_sympy_ast(node.body, namespace)
-
-    literal_value = _evaluate_sympy_literal_node(node)
-    if literal_value is not _MISSING_LITERAL:
-        return literal_value
-    if isinstance(node, ast.Name):
-        return _evaluate_name_node(node, namespace)
-    if isinstance(node, ast.Attribute):
-        return getattr(_evaluate_sympy_ast(node.value, namespace), node.attr)
-    if isinstance(node, ast.Tuple):
-        return tuple(_evaluate_sympy_ast(element, namespace) for element in node.elts)
-    if isinstance(node, ast.List):
-        return [_evaluate_sympy_ast(element, namespace) for element in node.elts]
-    if isinstance(node, ast.Call):
-        return _evaluate_sympy_call_node(node, namespace)
-    if isinstance(node, ast.BinOp):
-        return _evaluate_sympy_binop_node(node, namespace)
-    if isinstance(node, ast.UnaryOp):
-        return _evaluate_sympy_unary_node(node, namespace)
-
-    raise DisallowedExpressionError(f"Unsupported AST node: {type(node).__name__}")
-
-
-def _evaluate_validated_ast(node: ast.AST, namespace: dict):
-    """Evaluate an already-validated AST using a restricted namespace."""
-    if isinstance(node, ast.Expression):
-        return _evaluate_validated_ast(node.body, namespace)
-
-    literal_value = _evaluate_literal_node(node)
-    if literal_value is not _MISSING_LITERAL:
-        return literal_value
-    if isinstance(node, ast.Name):
-        return _evaluate_name_node(node, namespace)
-    if isinstance(node, ast.Attribute):
-        return getattr(_evaluate_validated_ast(node.value, namespace), node.attr)
-    if isinstance(node, ast.Call):
-        return _evaluate_call_node(node, namespace)
-    if isinstance(node, ast.BinOp):
-        return _evaluate_binop_node(node, namespace)
-    if isinstance(node, ast.UnaryOp):
-        return _evaluate_unary_node(node, namespace)
-
-    raise DisallowedExpressionError(f"Unsupported AST node: {type(node).__name__}")
-
-
-def _format_sympy_result(value: Any) -> str:
-    """Format SymPy results without degrading exact values like integers/rationals."""
-    if sympy is not None and isinstance(value, sympy.Basic):
-        if getattr(value, "is_Integer", False) or getattr(value, "is_Rational", False):
-            return str(value)
-        if getattr(value, "is_Number", False):
-            return str(value.evalf())
-    return str(value)
-
-
-def _math_answers_match(llm_answer: str, verified_result: Any) -> bool:
-    """Compare LLM and verified answers without evaluating untrusted input.
-
-    The answer string is untrusted model output: it is parsed ONLY through
-    the hardened safe_parse_expr (character allow-list, AST allow-list, no
-    builtins, cost-bounded) — never raw sympy.sympify(), whose eval sink
-    executes dunder-traversal gadgets smuggled in the answer turn
-    (GHSA-xmm6-8r3x-j567). Anything unparseable, and any missing
-    dependency, fails closed to False.
+    The packages are read from those already loaded, not imported here:
+    this module loads each one it can when it is imported, and verify_code
+    loads ``qwed_new`` before it asks. One that is not loaded is part of the
+    environment (``null``). One that is loaded with no version that can be
+    read gives None: the
+    environment cannot be named, so the answer is not cached at all.
     """
-    normalized_llm = llm_answer.strip()
-    verified_text = _format_sympy_result(verified_result)
-    if normalized_llm == verified_text:
-        return True
-    if sympy is None or safe_parse_expr is None:
-        return False
-    try:
-        llm_expr = safe_parse_expr(normalized_llm)
-        return sympy.simplify(llm_expr - verified_result) == 0
-    except Exception:
-        return False
-
-def _is_string_constant(node: ast.AST) -> bool:
-    """True for a string literal node (ast.Constant(str))."""
-    return isinstance(node, ast.Constant) and isinstance(node.value, str)
-
-
-def _iter_string_constants(node: ast.AST):
-    """Yield every string-literal node anywhere in the subtree rooted at node."""
-    for child in ast.walk(node):
-        if _is_string_constant(child):
-            yield child
-
-
-def _has_string_arg(node: ast.Call) -> bool:
-    """True if ANY argument subtree contains a string literal.
-
-    Deep by design: a string nested inside a tuple/list/call argument (e.g.
-    ``simplify(("x",))``) reaches sympify() exactly like a direct string
-    argument would, so container-wrapped strings must be caught here too
-    (GHSA-4v5r-g7f4-vvgc — incomplete fix for GHSA-xmm6-8r3x-j567).
-    """
-    for arg in node.args:
-        if next(_iter_string_constants(arg), None) is not None:
-            return True
-    for kw in node.keywords:
-        if next(_iter_string_constants(kw.value), None) is not None:
-            return True
-    return False
-
-
-_ALLOWED_SYMPY_FUNCS = {
-    'simplify', 'expand', 'factor', 'diff', 'integrate',
-    'solve', 'limit', 'series', 'summation',
-    'sin', 'cos', 'tan', 'exp', 'log', 'sqrt',
-    'Symbol', 'symbols', 'Rational', 'Integer',
-    'pi', 'E', 'oo', 'zoo', 'nan',
-}
-
-_SAFE_SYMPY_NODE_TYPES = (
-    ast.Name, ast.Constant, ast.Expression,
-    ast.Load, ast.BinOp, ast.UnaryOp,
-    ast.keyword, ast.Tuple, ast.List, ast.Pow,
-    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.USub,
-)
-
-# Builtins whitelisted in AST validation — must match _is_safe_sympy_call
-_SAFE_SYMPY_BUILTINS = {"abs": abs, "int": int}
-
-
-# Functions that execute/parse strings via sympify — must never receive string args.
-# Most sympy functions call sympify() internally, which uses eval().
-# Only Symbol/symbols/Rational/Integer/constants take string args safely.
-_SYMPY_SAFE_STRING_FUNCS = {'Symbol', 'symbols', 'Rational', 'Integer'}
-_SYMPY_FUNCS_REJECTING_STRING_ARGS = _ALLOWED_SYMPY_FUNCS - _SYMPY_SAFE_STRING_FUNCS
-
-
-def _is_safe_sympy_call(node: ast.Call) -> bool:
-    """Validate a single Call node against sympy allow-list."""
-    if any(keyword.arg is None for keyword in node.keywords):
-        return False
-    if isinstance(node.func, ast.Attribute):
-        if getattr(node.func.value, 'id', '') != 'sympy':
-            return False
-        if node.func.attr not in _ALLOWED_SYMPY_FUNCS:
-            return False
-        # Only reject string args for functions that evaluate strings
-        if node.func.attr in _SYMPY_FUNCS_REJECTING_STRING_ARGS:
-            return not _has_string_arg(node)
-    elif isinstance(node.func, ast.Name):
-        if node.func.id not in {'abs', 'int'}:
-            return False
-    else:
-        return False
-    return True
-
-
-def _is_safe_sympy_attribute(node: ast.Attribute) -> bool:
-    """Validate attribute access — only allow sympy.X for allowed functions."""
-    if not isinstance(node.value, ast.Name):
-        return False
-    return node.value.id == 'sympy' and node.attr in _ALLOWED_SYMPY_FUNCS
-
-
-def _is_safe_sympy_node(node: ast.AST) -> bool:
-    """Validate a single AST node for sympy expression safety."""
-    if isinstance(node, ast.Call):
-        return _is_safe_sympy_call(node)
-    if isinstance(node, ast.Attribute):
-        return _is_safe_sympy_attribute(node)
-    return isinstance(node, _SAFE_SYMPY_NODE_TYPES)
-
-
-def _collect_allowed_string_nodes(tree: ast.AST) -> set:
-    """Return the id()s of string literals that are DIRECT arguments of a
-    safe-string sympy call (Symbol/symbols/Rational/Integer).
-
-    These constructors take a string without routing it through sympify()'s
-    eval sink, so they are the only place a string literal may legally appear.
-    Every other string node is rejected by _is_safe_sympy_node.
-    """
-    allowed = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    environment: Dict[str, Any] = {
+        "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "implementation": sys.implementation.name,
+        # The builtins differ by platform too: WindowsError is one on Windows only.
+        "platform": sys.platform,
+    }
+    for name in ("qwed_sdk", "qwed_new", *libraries):
+        module = sys.modules.get(name)
+        if module is None:
+            environment[name] = None
             continue
-        fn = node.func
-        name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
-        if name in _SYMPY_SAFE_STRING_FUNCS:
-            for arg in node.args:
-                if _is_string_constant(arg):
-                    allowed.add(id(arg))
-            for kw in node.keywords:
-                if _is_string_constant(kw.value):
-                    allowed.add(id(kw.value))
-    return allowed
-
-
-def _is_safe_sympy_ast(tree: ast.AST) -> bool:
-    """Validate that an AST tree only contains allowed SymPy operations.
-
-    A string literal is allowed ONLY as the direct argument of a safe-string
-    constructor; any other string node (nested in a container, passed to a
-    sympify-backed function, or standing alone) is rejected. This is the
-    authoritative string gate — _has_string_arg stays as defense in depth.
-    """
-    allowed_strings = _collect_allowed_string_nodes(tree)
-    for node in ast.walk(tree):
-        if _is_string_constant(node) and id(node) not in allowed_strings:
-            return False
-        if not _is_safe_sympy_node(node):
-            return False
-    return True
-
-
-def _is_safe_sympy_expr(expr_str: str) -> bool:
-    """
-    Validate that expression only contains allowed SymPy operations.
-    Strictly whitelists safe functions to prevent code injection.
-    """
-    try:
-        tree = ast.parse(expr_str, mode='eval')
-        return _is_safe_sympy_ast(tree)
-    except SyntaxError:
-        return False
-
-
-def _safe_eval_sympy_expr(expr_str: str, local_vars: dict):
-    """Safely evaluate a SymPy expression using a validated AST walker."""
-    stripped = expr_str.strip()
-
-    try:
-        tree = ast.parse(stripped, mode='eval')
-    except SyntaxError as exc:
-        raise InvalidExpressionSyntaxError(str(exc)) from exc
-    if not _is_safe_sympy_ast(tree):
-        raise DisallowedExpressionError
-    # Layered defense: AST allow-list first, then CodeGuard, then restricted builtins.
-    _verify_expr_with_code_guard(stripped)
-
-    # Layered defense: AST allow-list first, then optional CodeGuard, then restricted namespace.
-    restricted_ns = {k: v for k, v in local_vars.items() if k != "__builtins__"}
-    restricted_ns.update(_SAFE_SYMPY_BUILTINS)
-
-    return _evaluate_sympy_ast(tree, restricted_ns)
-
-
-_ALLOWED_Z3_NAMES = {'Bool', 'And', 'Or', 'Not', 'Implies'}
-
-_SAFE_Z3_NODE_TYPES = (ast.Constant, ast.Expression, ast.Load)
-
-
-def _is_safe_z3_node(node: ast.AST) -> bool:
-    """Validate a single AST node for Z3 expression safety."""
-    if isinstance(node, ast.Call):
-        return isinstance(node.func, ast.Name) and node.func.id in _ALLOWED_Z3_NAMES
-    if isinstance(node, ast.Name):
-        return node.id in _ALLOWED_Z3_NAMES
-    return isinstance(node, _SAFE_Z3_NODE_TYPES)
-
-
-def _is_safe_z3_ast(tree: ast.AST) -> bool:
-    """Validate that an AST tree only contains allowed Z3 operations."""
-    return all(_is_safe_z3_node(node) for node in ast.walk(tree))
-
-
-def _is_safe_z3_expr(expr_str: str) -> bool:
-    """Validate that expression string only contains allowed Z3 operations.
-    
-    Backward-compatible wrapper around _is_safe_z3_ast.
-    """
-    try:
-        tree = ast.parse(expr_str, mode='eval')
-        return _is_safe_z3_ast(tree)
-    except SyntaxError:
-        return False
-
-
-def _safe_eval_z3_expr(expr_str: str, z3_namespace: dict):
-    """Safely evaluate a Z3 expression using AST compilation.
-    
-    Instead of eval(), this function:
-    1. Parses the expression into an AST (once)
-    2. Validates all nodes against the allow-list
-    3. Compiles the validated AST into a code object
-    4. Executes the compiled code in a restricted namespace (no builtins)
-    
-    This eliminates the eval() call that triggers S5334.
-    """
-    stripped = expr_str.strip()
-    
-    # Parse once and validate the AST
-    try:
-        tree = ast.parse(stripped, mode='eval')
-    except SyntaxError as exc:
-        raise InvalidExpressionSyntaxError(str(exc)) from exc
-    if not _is_safe_z3_ast(tree):
-        raise DisallowedExpressionError
-    # Layered defense: AST allow-list first, then CodeGuard, then restricted builtins.
-    _verify_expr_with_code_guard(stripped)
-    
-    # Layered defense: AST allow-list first, then optional CodeGuard, then restricted namespace.
-    restricted_ns = {k: v for k, v in z3_namespace.items() if k != "__builtins__"}
-    
-    return _evaluate_validated_ast(tree, restricted_ns)
+        version = _version_of(module)
+        if not isinstance(version, str) or not version.strip():
+            return None
+        environment[name] = version
+    # JSON, so no version string can run into the next one.
+    return json.dumps(environment, sort_keys=True, ensure_ascii=True)
 
 
 # The code-cache policy: results cached under another version are never
 # served: the old AST check's "v1" (GHSA-v8qq-v427-qrqc), and "v2", before
 # CodeVerifier admitted only listed modules, builtins and attributes
-# (GHSA-9r7q-mx75-hcj7). Bump it whenever CodeVerifier admits less.
+# (GHSA-9r7q-mx75-hcj7). Bump it whenever CodeVerifier admits less. The
+# installed qwed version is in the key too (_cache_environment), so a
+# release that forgets the bump still reads nothing an earlier one cached.
 CODE_CACHE_POLICY_VERSION = "code_verifier-v4"
 # verify_logic no longer reports verified (GHSA-8fwp); results cached under
 # the old policy said it did, so they are not read again.
@@ -588,18 +224,18 @@ def _show_github_nudge():
     )
     
     if should_show and HAS_COLOR:
-        print(f"\n{QWED.BRAND}{'─' * 60}{QWED.RESET}")
-        print(f"{QWED.BRAND}✨ Verified by QWED{QWED.RESET} {QWED.INFO}| Model Agnostic AI Verification{QWED.RESET}")
-        print(f"{QWED.SUCCESS}💚 If QWED saved you time, give us a ⭐ on GitHub!{QWED.RESET}")
-        print(f"{QWED.INFO}👉 https://github.com/QWED-AI/qwed-verification{QWED.RESET}")
-        print(f"{QWED.BRAND}{'─' * 60}{QWED.RESET}\n")
+        _status(f"\n{QWED.BRAND}{'─' * 60}{QWED.RESET}")
+        _status(f"{QWED.BRAND}✨ Verified by QWED{QWED.RESET} {QWED.INFO}| Model Agnostic AI Verification{QWED.RESET}")
+        _status(f"{QWED.SUCCESS}💚 If QWED saved you time, give us a ⭐ on GitHub!{QWED.RESET}")
+        _status(f"{QWED.INFO}👉 https://github.com/QWED-AI/qwed-verification{QWED.RESET}")
+        _status(f"{QWED.BRAND}{'─' * 60}{QWED.RESET}\n")
     elif should_show:
         # Non-colored fallback
-        print("\n" + "─" * 60)
-        print("✨ Verified by QWED | Model Agnostic AI Verification")
-        print("💚 If QWED saved you time, give us a ⭐ on GitHub!")
-        print("👉 https://github.com/QWED-AI/qwed-verification")
-        print("─" * 60 + "\n")
+        _status("\n" + "─" * 60)
+        _status("✨ Verified by QWED | Model Agnostic AI Verification")
+        _status("💚 If QWED saved you time, give us a ⭐ on GitHub!")
+        _status("👉 https://github.com/QWED-AI/qwed-verification")
+        _status("─" * 60 + "\n")
 
 
 class QWEDLocal:
@@ -626,6 +262,7 @@ class QWEDLocal:
         cache_ttl: int = 86400,  # 24 hours
         mask_pii: bool = False,  # NEW: Enable PII masking
         pii_entities: Optional[List[str]] = None,  # NEW: Custom PII types
+        engine_timeout: float = 10.0,
         **kwargs
     ):
         """
@@ -639,6 +276,11 @@ class QWEDLocal:
                 QWED names no default model.
             cache: Enable smart caching (default: True)
             cache_ttl: Cache time-to-live in seconds (default: 24 hours)
+            engine_timeout: Seconds SymPy or Z3 may work on a model's expression
+                (default: 10, at most 3600). Not a deadline for the whole check:
+                the model's calls, starting a maths worker, waiting for a busy
+                one (at most as long again) and reading a formula before Z3
+                gets it come on top.
             **kwargs: Additional arguments for LLM client
         
         Examples:
@@ -662,6 +304,7 @@ class QWEDLocal:
                 "QWEDLocal needs a model: pass model='...' with a model your "
                 "provider serves. QWED names no default model."
             )
+        self.engine_timeout = _engine_timeout(engine_timeout)
         self.provider = provider
         self.model = model
         self.api_key = api_key
@@ -757,10 +400,25 @@ class QWEDLocal:
         self.has_z3 = Solver is not None
         
         if not self.has_sympy:
-            print("⚠️  SymPy not found. Math verification disabled. Install: pip install sympy")
+            _status("⚠️  SymPy not found. Math verification disabled. Install: pip install sympy")
         if not self.has_z3:
-            print("⚠️  Z3 not found. Logic verification disabled. Install: pip install z3-solver")
+            _status("⚠️  Z3 not found. Logic verification disabled. Install: pip install z3-solver")
     
+    def _cache_context(self, model: str, policy_version: str, *libraries: str):
+        """The context an answer is cached under, or None when it is not
+        cached: the cache is off, or the environment cannot be named."""
+        if not self._cache:
+            return None
+        environment = _cache_environment(*libraries)
+        if environment is None:
+            return None
+        return self._cache_context_class(
+            provider=self.provider or "local",
+            model=model,
+            policy_version=policy_version,
+            env_fingerprint=environment,
+        )
+
     @property
     def cache_stats(self):
         """Get cache statistics."""
@@ -773,7 +431,7 @@ class QWEDLocal:
         if self._cache:
             self._cache.print_stats()
         else:
-            print("⚠️  Caching is disabled.")
+            _status("⚠️  Caching is disabled.")
     
     def _call_llm(self, prompt: str, system: Optional[str] = None) -> str:
         """
@@ -788,10 +446,10 @@ class QWEDLocal:
             
             if pii_report["pii_detected"] > 0:
                 if HAS_COLOR:
-                    print(f"{QWED.WARNING}🛡️  Privacy Shield Active: {pii_report['pii_detected']} PII entities masked{QWED.RESET}")
-                    # print(f"   Types: {', '.join(pii_report['types'])}") # Optional verbose
+                    _status(f"{QWED.WARNING}🛡️  Privacy Shield Active: {pii_report['pii_detected']} PII entities masked{QWED.RESET}")
+                    # _status(f"   Types: {', '.join(pii_report['types'])}") # Optional verbose
                 else:
-                    print(f"🛡️  Privacy Shield Active: {pii_report['pii_detected']} PII entities masked")
+                    _status(f"🛡️  Privacy Shield Active: {pii_report['pii_detected']} PII entities masked")
 
         if self.client_type == "openai":
             messages = []
@@ -841,6 +499,44 @@ class QWEDLocal:
         # For now, try math verification
         return self.verify_math(query)
     
+    def _check_math(self, answer: str, expression: str) -> Dict[str, Any]:
+        """Check a model's *answer* against its *expression* in a maths
+        worker: ``value`` and ``consistent``, the ``error`` that stopped it,
+        or a ``reason`` and ``message`` if it did not finish (#716)."""
+        from qwed_new.core import math_worker
+
+        result = math_worker.run_math(
+            math_worker.MODEL_EXPRESSION, (answer, expression), time_limit=self.engine_timeout
+        )
+        if isinstance(result, dict):
+            return result
+        reason = result.developer_fields["constraint_id"]
+        message = {
+            math_worker.MATH_TIMEOUT: f"SymPy did not finish the model's own expression in {self.engine_timeout:g} seconds",
+            math_worker.MATH_OUT_OF_MEMORY: "SymPy ran out of memory on the model's own expression",
+            math_worker.MATH_CAPACITY: "every maths worker was busy",
+        }.get(reason, "the maths worker process failed")
+        return {"reason": reason, "message": message}
+
+    @staticmethod
+    def _undecided_math(answer: str, expression: str, check: Dict[str, Any]) -> VerificationResult:
+        """The result when SymPy did not finish: neither consistent nor not."""
+        if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
+            _status(f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} ({check['message']})")
+        return VerificationResult(
+            verified=False,
+            value="UNKNOWN",
+            error=f"Not verified: {check['message']}.",
+            evidence={
+                "llm_answer": answer,
+                "sympy_expr": expression.strip(),
+                "method": "sympy_eval_safe",
+                "consistent": None,
+                "reason": check["reason"],
+                "translation_verified": False,
+            }
+        )
+
     def verify_math(self, query: str) -> VerificationResult:
         """
         Check a model's answer to a maths question against its own expression.
@@ -852,6 +548,9 @@ class QWEDLocal:
         ``verified`` (GHSA-r9hc). When they disagree, the model contradicted
         its own expression (``evidence["consistent"]`` is False). To verify
         an equation you wrote yourself, send it to /verify/math.
+        SymPy runs in a worker process, for at most ``engine_timeout``
+        seconds. If it does not finish, nothing was decided: the value is
+        ``UNKNOWN`` and ``evidence["consistent"]`` is None.
         Checks cache first to save API costs.
         """
         if not self.has_sympy:
@@ -861,21 +560,17 @@ class QWEDLocal:
             )
         
         # Check cache first (save $$!)
-        if self._cache:
-            _math_ctx = self._cache_context_class(
-                provider=self.provider or "local",
-                model=self.model,
-                policy_version=MATH_CACHE_POLICY_VERSION,
-            )
+        _math_ctx = self._cache_context(self.model, MATH_CACHE_POLICY_VERSION, "sympy")
+        if _math_ctx is not None:
             cached_result = self._cache.get(query, _math_ctx)
             if cached_result:
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    print(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
+                    _status(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
                 return VerificationResult(**cached_result)
         
         # Show QWED branding
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Math Engine{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Math Engine{QWED.RESET}")
         
         # Step 1: Ask LLM for answer
         prompt = f"""Solve this math problem and respond ONLY with the numerical answer:
@@ -889,7 +584,7 @@ Answer (number only):"""
             llm_answer = llm_response.strip()
             
             if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                print(f"{QWED.INFO}📝 LLM Response: {llm_answer}{QWED.RESET}")
+                _status(f"{QWED.INFO}📝 LLM Response: {llm_answer}{QWED.RESET}")
             
             # Step 2: Ask LLM for symbolic expression
             expr_prompt = f"""Convert this to a SymPy expression that we can verify:
@@ -903,23 +598,18 @@ SymPy code:"""
             
             llm_expr = self._call_llm(expr_prompt)
             
-            # Step 3: Verify with SymPy
-            # Parse and evaluate the expression
-            # (In production, use safe eval with restricted namespace)
-            local_vars = {"sympy": sympy, "x": sympy.Symbol('x')}
-            
+            # Step 3: Verify with SymPy, in a worker process with a time limit
             try:
-                # Use safe eval with AST whitelist (module-level validator)
+                check = self._check_math(llm_answer, llm_expr)
+                if "reason" in check:
+                    return self._undecided_math(llm_answer, llm_expr, check)
+                if "error" in check:
+                    raise ValueError(check["error"])
+                verified_value = check["value"]
 
-                # AST-validated eval via _safe_eval_sympy_expr (fixes S5334)
-                verified_result = _safe_eval_sympy_expr(llm_expr, local_vars)
-                
-                verified_value = _format_sympy_result(verified_result)
-                
-                # Compare LLM answer with the computed result. Agreement is
-                # not verification: the expression is the model's own
-                # reading of the query.
-                is_correct = _math_answers_match(llm_answer, verified_result)
+                # Agreement is not verification: the expression is the
+                # model's own reading of the query.
+                is_correct = check["consistent"]
                 
                 result = VerificationResult(
                     verified=False,
@@ -941,7 +631,7 @@ SymPy code:"""
                 )
                 
                 # Save to cache for future use
-                if self._cache and is_correct:
+                if _math_ctx is not None and is_correct:
                     cache_data = {
                         "verified": result.verified,
                         "value": result.value,
@@ -954,21 +644,21 @@ SymPy code:"""
                 # Show result with branding
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
                     if is_correct:
-                        print(
+                        _status(
                             f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} {QWED.VALUE}→ {verified_value}{QWED.RESET} "
                             "(the model's answer agrees with its own expression; whether that expression "
                             "means the question was not checked)"
                         )
                     else:
-                        print(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
-                        print(f"  LLM said: {llm_answer}")
-                        print(f"  Verified: {verified_value}")
+                        _status(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
+                        _status(f"  LLM said: {llm_answer}")
+                        _status(f"  Verified: {verified_value}")
                 
                 return result
             
             except Exception as e:
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    print(f"{QWED.ERROR}❌ Verification failed: {str(e)}{QWED.RESET}")
+                    _status(f"{QWED.ERROR}❌ Verification failed: {str(e)}{QWED.RESET}")
                 
                 return VerificationResult(
                     verified=False,
@@ -981,7 +671,7 @@ SymPy code:"""
         
         except Exception as e:
             if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                print(f"{QWED.ERROR}❌ LLM call failed: {str(e)}{QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ LLM call failed: {str(e)}{QWED.RESET}")
             
             return VerificationResult(
                 verified=False,
@@ -999,6 +689,8 @@ SymPy code:"""
         never ``verified`` (GHSA-8fwp). When they disagree, the model
         contradicted its own formula (``evidence["consistent"]`` is False).
         To verify a formula you wrote yourself, use ``LogicVerifier``.
+        Z3 stops after ``engine_timeout`` seconds; then nothing was decided:
+        the value is ``UNKNOWN`` and ``evidence["consistent"]`` is None.
         Checks cache first to save API costs.
         """
         if not self.has_z3:
@@ -1008,21 +700,17 @@ SymPy code:"""
             )
         
         # Check cache first
-        if self._cache:
-            _logic_ctx = self._cache_context_class(
-                provider=self.provider or "local",
-                model=self.model,
-                policy_version=LOGIC_CACHE_POLICY_VERSION,
-            )
+        _logic_ctx = self._cache_context(self.model, LOGIC_CACHE_POLICY_VERSION, "z3")
+        if _logic_ctx is not None:
             cached_result = self._cache.get(query, _logic_ctx)
             if cached_result:
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    print(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
+                    _status(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
                 return VerificationResult(**cached_result)
         
         # Show QWED branding
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Logic Engine{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Logic Engine{QWED.RESET}")
         
         # Step 1: Ask LLM for answer
         prompt = f"""Solve this logic problem and respond with TRUE or FALSE:
@@ -1036,7 +724,7 @@ Answer (TRUE or FALSE only):"""
             llm_answer = llm_response.strip().upper()
             
             if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                print(f"{QWED.INFO}📝 LLM Response: {llm_answer}{QWED.RESET}")
+                _status(f"{QWED.INFO}📝 LLM Response: {llm_answer}{QWED.RESET}")
             
             # Step 2: Ask LLM for Z3 boolean expression
             expr_prompt = f"""Convert this logic statement to Python Z3 code:
@@ -1069,10 +757,13 @@ Z3 code:"""
                 # Validate and execute using AST-safe evaluation
                 # Uses _safe_eval_z3_expr which parses, validates, compiles
                 # from AST, and executes without raw eval() (fixes S5334)
+                from qwed_new.core.model_expression import _safe_eval_z3_expr
+
                 expr = _safe_eval_z3_expr(llm_expr, z3_namespace)
                 
                 # Use Z3 solver
                 solver = Solver()
+                solver.set("timeout", max(1, int(self.engine_timeout * 1000)))
                 solver.add(expr)
                 
                 # Check satisfiability
@@ -1109,7 +800,7 @@ Z3 code:"""
                 )
                 
                 # Save to cache
-                if self._cache and is_correct:
+                if _logic_ctx is not None and is_correct:
                     cache_data = {
                         "verified": verification_result.verified,
                         "value": verification_result.value,
@@ -1122,23 +813,23 @@ Z3 code:"""
                 # Show result
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
                     if undecided:
-                        print(f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} (Z3 could not decide the model's formula)")
+                        _status(f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} (Z3 could not decide the model's formula)")
                     elif is_correct:
-                        print(
+                        _status(
                             f"{QWED.WARNING}\u26a0  NOT VERIFIED{QWED.RESET} {QWED.VALUE}→ {is_satisfiable}{QWED.RESET} "
                             "(the model's answer agrees with its own formula; whether that formula "
                             "means the question was not checked)"
                         )
                     else:
-                        print(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
-                        print(f"  LLM said: {llm_answer}")
-                        print(f"  Z3 result: {is_satisfiable}")
+                        _status(f"{QWED.ERROR}❌ MISMATCH{QWED.RESET}")
+                        _status(f"  LLM said: {llm_answer}")
+                        _status(f"  Z3 result: {is_satisfiable}")
                 
                 return verification_result
             
             except Exception as e:
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    print(f"{QWED.ERROR}❌ Z3 verification failed: {str(e)}{QWED.RESET}")
+                    _status(f"{QWED.ERROR}❌ Z3 verification failed: {str(e)}{QWED.RESET}")
                 
                 return VerificationResult(
                     verified=False,
@@ -1151,7 +842,7 @@ Z3 code:"""
         
         except Exception as e:
             if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                print(f"{QWED.ERROR}❌ LLM call failed: {str(e)}{QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ LLM call failed: {str(e)}{QWED.RESET}")
             
             return VerificationResult(
                 verified=False,
@@ -1191,29 +882,27 @@ Z3 code:"""
         # Check cache first. The policy version names the verifier, so a
         # result cached by the old AST check is never served (GHSA-v8qq).
         cache_key = f"code:{code}"
-        _code_ctx = None
-        if self._cache:
-            _code_ctx = self._cache_context_class(
-                provider=self.provider or "local",
-                model="code_verifier",
-                policy_version=CODE_CACHE_POLICY_VERSION,
-            )
+        _code_ctx = self._cache_context("code_verifier", CODE_CACHE_POLICY_VERSION)
+        if _code_ctx is not None:
             cached_result = self._cache.get(cache_key, _code_ctx)
             if cached_result:
                 if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                    print(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
+                    _status(f"{QWED.SUCCESS}⚡ Cache HIT{QWED.RESET} {QWED.INFO}(saved API call!){QWED.RESET}")
                 return VerificationResult(**cached_result)
 
         # Show QWED branding
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Code Security Engine{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Code Security Engine{QWED.RESET}")
 
         try:
+            # CodeVerifier as it is built by default. If this ever takes a
+            # configuration (bound_names, trusted_modules), the configuration
+            # must go into the cache key with the environment (#782).
             diagnostic = CodeVerifier().verify_code(code, language=language)
             admission = admission_decision(diagnostic).value
         except Exception as e:
             if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-                print(f"{QWED.ERROR}❌ Analysis failed: {str(e)}{QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ Analysis failed: {str(e)}{QWED.RESET}")
             return VerificationResult(
                 verified=False,
                 value="UNVERIFIABLE",
@@ -1233,13 +922,15 @@ Z3 code:"""
                 "critical_count": fields.get("critical_count"),
                 "issues": fields.get("issues", []),
                 "proof_ref": diagnostic.proof_ref,
+                # How proof_ref was computed, as the token's qwed.proof_encoding says it.
+                "proof_encoding": diagnostic.proof_encoding,
                 "method": "code_verifier",
                 "language": language,
             }
         )
 
         # Save to cache
-        if self._cache:
+        if _code_ctx is not None:
             cache_data = {
                 "verified": result.verified,
                 "value": result.value,
@@ -1251,13 +942,13 @@ Z3 code:"""
         # Show result
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
             if is_safe:
-                print(f"{QWED.SUCCESS}✅ SAFE CODE{QWED.RESET} {QWED.INFO}(CodeVerifier admitted it){QWED.RESET}")
+                _status(f"{QWED.SUCCESS}✅ SAFE CODE{QWED.RESET} {QWED.INFO}(CodeVerifier admitted it){QWED.RESET}")
                 _show_github_nudge()
             else:
-                print(f"{QWED.ERROR}❌ UNSAFE CODE{QWED.RESET} {QWED.INFO}({diagnostic.status.value} · {admission}){QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ UNSAFE CODE{QWED.RESET} {QWED.INFO}({diagnostic.status.value} · {admission}){QWED.RESET}")
                 for issue in result.evidence["issues"][:3]:
                     description = issue.get("description", issue) if isinstance(issue, dict) else issue
-                    print(f"  {QWED.ERROR}⚠️  {description}{QWED.RESET}")
+                    _status(f"  {QWED.ERROR}⚠️  {description}{QWED.RESET}")
 
         return result
 
@@ -1291,12 +982,12 @@ Z3 code:"""
         result = guard.verify_shell_command(command)
         
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| System Integrity Engine{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| System Integrity Engine{QWED.RESET}")
             if result["verified"]:
-                print(f"{QWED.SUCCESS}✅ SAFE COMMAND{QWED.RESET}")
+                _status(f"{QWED.SUCCESS}✅ SAFE COMMAND{QWED.RESET}")
             else:
-                print(f"{QWED.ERROR}❌ BLOCKED: {result.get('risk', 'SECURITY_RISK')}{QWED.RESET}")
-                print(f"  {QWED.WARNING}{result.get('message', '')}{QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ BLOCKED: {result.get('risk', 'SECURITY_RISK')}{QWED.RESET}")
+                _status(f"  {QWED.WARNING}{result.get('message', '')}{QWED.RESET}")
         
         return VerificationResult(
             verified=result["verified"],
@@ -1339,12 +1030,12 @@ Z3 code:"""
         result = guard.verify_file_access(filepath, operation)
         
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| File Sandbox Engine{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| File Sandbox Engine{QWED.RESET}")
             if result["verified"]:
-                print(f"{QWED.SUCCESS}✅ ACCESS ALLOWED{QWED.RESET}")
+                _status(f"{QWED.SUCCESS}✅ ACCESS ALLOWED{QWED.RESET}")
             else:
-                print(f"{QWED.ERROR}❌ BLOCKED: {result.get('risk', 'SANDBOX_ESCAPE')}{QWED.RESET}")
-                print(f"  {QWED.WARNING}{result.get('message', '')}{QWED.RESET}")
+                _status(f"{QWED.ERROR}❌ BLOCKED: {result.get('risk', 'SANDBOX_ESCAPE')}{QWED.RESET}")
+                _status(f"  {QWED.WARNING}{result.get('message', '')}{QWED.RESET}")
         
         return VerificationResult(
             verified=result["verified"],
@@ -1363,7 +1054,8 @@ Z3 code:"""
             config_data: Dict, list, or string to scan for secrets.
         
         Returns:
-            VerificationResult with verified=False if secrets found.
+            VerificationResult with verified=False if secrets are found, or
+            if a part of the configuration could not be read.
         """
         from .guards.config_guard import ConfigGuard
         
@@ -1371,20 +1063,31 @@ Z3 code:"""
         result = guard.verify_config_safety(config_data)
         
         if HAS_COLOR and os.getenv("QWED_QUIET") != "1":
-            print(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Config Security Engine{QWED.RESET}")
-            if result["verified"]:
-                print(f"{QWED.SUCCESS}✅ NO SECRETS DETECTED{QWED.RESET}")
-            else:
-                print(f"{QWED.ERROR}❌ SECRETS FOUND: {len(result.get('violations', []))}{QWED.RESET}")
-                for v in result.get("violations", [])[:3]:
-                    print(f"  {QWED.WARNING}⚠️  {v.get('type', 'SECRET')} at {v.get('path', 'unknown')}{QWED.RESET}")
+            _status(f"\n{QWED.BRAND}🔬 QWED Verification{QWED.RESET} {QWED.INFO}| Config Security Engine{QWED.RESET}")
+            self._show_config_result(result)
         
+        if result["verified"]:
+            value = "CLEAN"
+        else:
+            value = "SECRETS_DETECTED" if result["violations"] else "NOT_READ"
         return VerificationResult(
             verified=result["verified"],
-            value="CLEAN" if result["verified"] else "SECRETS_DETECTED",
+            value=value,
             confidence=1.0,
             evidence=result
         )
+
+    @staticmethod
+    def _show_config_result(result: Dict[str, Any]) -> None:
+        if result["verified"]:
+            _status(f"{QWED.SUCCESS}✅ NO SECRETS DETECTED{QWED.RESET}")
+            return
+        if result["violations"]:
+            _status(f"{QWED.ERROR}❌ SECRETS FOUND: {len(result['violations'])}{QWED.RESET}")
+        if result.get("unread"):
+            _status(f"{QWED.ERROR}❌ NOT READ: {len(result['unread'])} part(s){QWED.RESET}")
+        for v in result["violations"][:3]:
+            _status(f"  {QWED.WARNING}⚠️  {v.get('type', 'SECRET')} at {v.get('path', 'unknown')}{QWED.RESET}")
 
 
 # Convenience function

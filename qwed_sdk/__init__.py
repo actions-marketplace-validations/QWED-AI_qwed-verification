@@ -29,7 +29,7 @@ Framework Integrations:
     from qwed_sdk.crewai import QWEDVerifiedAgent, QWEDVerificationTool
 """
 
-from qwed_sdk.client import QWEDClient, QWEDAsyncClient
+from qwed_sdk.client import InsecureTransportError, QWEDClient, QWEDAsyncClient
 from qwed_sdk.attestation import (
     AttestationError,
     checkpoint_holds,
@@ -63,10 +63,11 @@ from qwed_new.core.verification_context import (
     is_valid_document,
 )
 
-__version__ = "16.0.0"
+__version__ = "19.0.0"
 __all__ = [
     "QWEDClient",
     "QWEDAsyncClient",
+    "InsecureTransportError",
     "AttestationError",
     "verify_attestation",
     "verify_document_attestation",

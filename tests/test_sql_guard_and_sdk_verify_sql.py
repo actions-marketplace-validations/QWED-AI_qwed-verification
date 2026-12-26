@@ -90,7 +90,7 @@ def test_the_guard_refuses_what_is_not_one_statement(query):
 # ---------------------------------------------------------------- verify_sql
 
 def _client(monkeypatch, respond):
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="http://qwed.test", allow_insecure_http=True)
     calls = []
 
     def request(method, endpoint, **kwargs):
@@ -123,7 +123,9 @@ def test_verify_sql_never_runs_the_local_guard(monkeypatch):
         raise AssertionError("SQLGuard must not decide verify_sql")
 
     monkeypatch.setattr(SQLGuard, "verify_query", refuse)
-    client, calls = _client(monkeypatch, lambda payload: {"status": "VERIFIED", "is_valid": True, "admission": "ADMIT"})
+    client, calls = _client(monkeypatch, lambda payload: {
+        "status": "VERIFIED", "is_valid": True, "admission": "ADMIT", "proof_ref": "sha256:" + "ab" * 32,
+    })
 
     assert client.verify_sql("SELECT 1").is_verified is True
     assert len(calls) == 1
@@ -131,7 +133,7 @@ def test_verify_sql_never_runs_the_local_guard(monkeypatch):
 
 @pytest.mark.parametrize("error", [httpx.ConnectError("refused"), httpx.TimeoutException("slow")])
 def test_verify_sql_is_unverifiable_without_the_server(monkeypatch, error):
-    client = QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = QWEDClient(api_key="k", base_url="http://qwed.test", allow_insecure_http=True)
 
     def request(*args, **kwargs):
         raise error

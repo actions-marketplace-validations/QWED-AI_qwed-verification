@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException, Depends, Header, UploadFile, File, Form, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator, model_validator
@@ -28,9 +29,18 @@ from qwed_new.core.diagnostics import (
     merge_diagnostic_result,
 )
 from qwed_new.core.math_identity import math_parse_error_result
+from qwed_new.core.math_context import math_context_refusal
 from qwed_new.core.math_worker import run_math_async
+from qwed_new.core.sql_dialects import (
+    DEFAULT_ROUTE_DIALECT,
+    OMITTED_DIALECT_WARNING,
+    UNSUPPORTED_DIALECT_MESSAGE,
+    dialect_or_none,
+)
 from qwed_new.core.safe_parser import SafeParserError
 from qwed_new.api.verification_context_routes import router as verification_context_router
+from qwed_new.api.json_body import UniqueJsonKeysMiddleware
+from qwed_new.api.request_text import batch_items_refusal, required_text
 from qwed_new.core.reverification import CODE_VERIFY_TIMEOUT_SECONDS
 
 # Configure logging
@@ -48,8 +58,9 @@ from qwed_new.core.route_diagnostics import (
 )
 from qwed_new.core.trust import AdmissionRule, attest_and_enforce
 from qwed_new.core.tenant_context import get_current_tenant, TenantContext
-from qwed_new.core.database import create_db_and_tables, get_session
+from qwed_new.core.database import create_db_and_tables, get_session, gives_connection_back, release_connection
 from qwed_new.core.audit_logger import get_audit_logger
+from qwed_new.core.audit_queue import append_off_the_loop
 from qwed_new.core.attestation import get_attestation_service
 from qwed_new.core.models import VerificationLog, ApiKey, User, Organization
 from qwed_new.core.rate_limiter import check_rate_limit
@@ -72,7 +83,7 @@ TenantDependency = Annotated[TenantContext, Depends(get_current_tenant)]
 SessionDependency = Annotated[Session, Depends(get_session)]
 AgentTokenHeader = Annotated[str, Header(...)]
 
-APP_VERSION = "16.0.0"
+APP_VERSION = "19.0.0"
 
 app = FastAPI(
     title="QWED API",
@@ -294,6 +305,7 @@ _BODY_LIMITS["/verify/image"] = _IMAGE_BODY_LIMIT_BYTES
 # Registered BEFORE CORSMiddleware: add_middleware is LIFO, so CORS must be
 # added last to stay outermost and stamp its headers onto the 413s this
 # middleware short-circuits with (Sentry + Sonar on PR #354).
+app.add_middleware(UniqueJsonKeysMiddleware)  # inside the body cap
 app.add_middleware(
     _BodySizeLimitMiddleware,
     limits=_BODY_LIMITS,
@@ -466,6 +478,11 @@ def _safe_commit_log(log):
         raise AuditPersistenceError() from None
 
 
+async def _commit_log(log) -> None:
+    """``_safe_commit_log`` off the event loop (see core/audit_queue.py)."""
+    await append_off_the_loop(_safe_commit_log, log)
+
+
 class VerifyRequest(BaseModel):
     query: str
     provider: Optional[str] = None
@@ -498,6 +515,7 @@ def get_optional_current_user(
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
 
+    release_connection(session, user)
     return user
 
 
@@ -519,6 +537,7 @@ def get_optional_api_key_record(
     hashed_key = hash_api_key(x_api_key)
     statement = select(ApiKey).where(ApiKey.key_hash == hashed_key, ApiKey.is_active)
     api_key = session.execute(statement).scalars().first()
+    release_connection(session, *([api_key] if api_key else []))
 
     # Any x-api-key that is not a usable credential resolves to None, never a
     # raise, so a request that also carries a valid operator JWT is not
@@ -643,7 +662,7 @@ async def verify_natural_language(
         admission=admission.value,  # #307: as returned
         raw_llm_output=raw_llm_output,  # #578: the model's translation
     )
-    _safe_commit_log(log)
+    await _commit_log(log)
 
     response = _merge_response(dr)
     response["admission"] = admission.value
@@ -654,7 +673,7 @@ async def verify_natural_language(
 _natural_language_diagnostic = natural_language_diagnostic
 
 
-def _logic_route_response(dr: DiagnosticResult, query: str, organization_id) -> dict:
+async def _logic_route_response(dr: DiagnosticResult, query: str, organization_id) -> dict:
     """Enforce, log and return a /verify/logic verdict.
 
     The verdict covers the constraints an LLM wrote from the question, not the
@@ -676,7 +695,7 @@ def _logic_route_response(dr: DiagnosticResult, query: str, organization_id) -> 
         admission=admission.value,
         raw_llm_output=raw_llm_output,
     )
-    _safe_commit_log(log)
+    await _commit_log(log)
     response = _merge_response(dr)
     response["admission"] = admission.value
     return response
@@ -702,7 +721,7 @@ async def verify_logic(
         )
 
         # Shared with /verify/batch (#494).
-        return _logic_route_response(logic_diagnostic(result), request.query, tenant.organization_id)
+        return await _logic_route_response(logic_diagnostic(result), request.query, tenant.organization_id)
 
     except HTTPException:
         raise
@@ -724,7 +743,7 @@ async def verify_logic(
         # The model's translation, where it returned one, still goes to the
         # audit row (#578).
         dr = dr.with_audit_record(raw_llm_output_of(result))
-        return _logic_route_response(dr, request.query, tenant.organization_id)
+        return await _logic_route_response(dr, request.query, tenant.organization_id)
 
 # #353 (CodeAnt + CodeRabbit on PR #354): the byte cap bounds TRANSFER,
 # not pandas memory — parse in chunks and abort the moment the accumulated
@@ -856,7 +875,7 @@ async def verify_stats(
             domain="STATS",
             raw_llm_output=raw_llm_output,
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         return _merge_response(dr)
     except HTTPException:
@@ -877,7 +896,7 @@ async def verify_stats(
             is_verified=False,
             domain="STATS"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr)
 
 
@@ -898,10 +917,7 @@ async def verify_fact(
     }
     """
     check_rate_limit(tenant.api_key)
-    claim = request.get("claim")
-    context = request.get("context")
-    if not claim or not context:
-        raise HTTPException(status_code=400, detail="Missing 'claim' or 'context'")
+    claim, context = (required_text(request, name, "Missing 'claim' or 'context'") for name in ("claim", "context"))
 
     try:
         from qwed_new.core.fact_verifier import FactVerifier
@@ -952,7 +968,7 @@ async def verify_fact(
             domain="FACT",
             raw_llm_output=raw_llm_output,
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         return _merge_response(dr)
 
@@ -973,7 +989,7 @@ async def verify_fact(
             is_verified=False,
             domain="FACT"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr)
 
 
@@ -984,7 +1000,7 @@ async def verify_code(
     session: Session = Depends(get_session)
 ):
     check_rate_limit(tenant.api_key)
-    code = request.get("code")
+    code = required_text(request, "code")
 
     try:
         from qwed_new.core.code_verifier import CodeVerifier
@@ -1028,7 +1044,7 @@ async def verify_code(
             domain="CODE",
             admission=admission.value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         response = _merge_response(dr)
         response["admission"] = admission.value
@@ -1052,22 +1068,24 @@ async def verify_code(
             domain="CODE",
             admission=admission_decision(dr).value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         response = _merge_response(dr)
         response["admission"] = admission_decision(dr).value
         return response
 
 
-@app.post("/verify/math")
+@app.post("/verify/math", responses={400: {"description": "Missing 'expression', or an unsupported 'context'"}})
 async def verify_math(
     request: dict,
     tenant: TenantContext = Depends(get_current_tenant),
     session: Session = Depends(get_session)
 ):
     check_rate_limit(tenant.api_key)
-    expression = request.get("expression")
-    if not expression:
-        raise HTTPException(status_code=400, detail="Missing 'expression'")
+    expression = required_text(request, "expression")
+    # A context is applied or refused, never ignored (#783).
+    refusal = math_context_refusal(expression, request.get("context"))
+    if refusal:
+        raise HTTPException(status_code=400, detail=refusal)
 
     try:
         # SymPy runs in a worker process with a wall-clock limit (GHSA-qgjc):
@@ -1098,7 +1116,7 @@ async def verify_math(
             domain="MATH",
             admission=admission.value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         response = _merge_response(dr)
         response["admission"] = admission.value
@@ -1127,7 +1145,7 @@ async def verify_math(
             domain="MATH",
             admission=admission_decision(dr).value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         response = _merge_response(dr)
         response["admission"] = admission_decision(dr).value
         return response
@@ -1135,7 +1153,18 @@ async def verify_math(
 
 @app.post(
     "/verify/sql",
-    responses={400: {"description": "Missing required field: 'query' or 'schema_ddl'"}},
+    description=(
+        "Verify a SQL query against `schema_ddl`, read in `dialect`: sqlglot's name for the dialect "
+        "(`sqlite`, `postgres`, `mysql`, ...), in any case; `postgresql` is read as `postgres`. "
+        "The verdict holds for that dialect and that schema only: the same text can mean something "
+        "else in another dialect (`||` joins text in SQLite and PostgreSQL, and is OR in MySQL), and "
+        "QWED does not check which dialect your database speaks. A `dialect` that is null, empty or "
+        "not a known dialect's name is answered with 400. Without `dialect` the query is verified "
+        "with SQLite semantics only, and the response has a `warnings` entry with the code "
+        "`sql.dialect_omitted`; a later major release requires `dialect`. The dialect used is "
+        "returned in `developer_fields.dialect`."
+    ),
+    responses={400: {"description": "Missing 'query' or 'schema_ddl', or a 'dialect' that is not a known dialect's name"}},
 )
 async def verify_sql(
     request: dict,
@@ -1143,18 +1172,20 @@ async def verify_sql(
     session: Session = Depends(get_session)
 ):
     check_rate_limit(tenant.api_key)
-    query = request.get("query")
-    if not query:
-        raise HTTPException(status_code=400, detail="Missing 'query'")
-    schema_ddl = request.get("schema_ddl")
-    if not schema_ddl:
-        raise HTTPException(status_code=400, detail="Missing 'schema_ddl'")
+    query = required_text(request, "query")
+    schema_ddl = required_text(request, "schema_ddl")
+    # The dialect is part of what is verified (#556). Named, it must be a
+    # dialect's name: null, "" and unknown names are refused, never read as
+    # another dialect. Not named, the query is verified as SQLite, and the
+    # answer says so.
+    dialect_omitted = "dialect" not in request
+    dialect = DEFAULT_ROUTE_DIALECT if dialect_omitted else dialect_or_none(request["dialect"])
+    if dialect is None:
+        raise HTTPException(status_code=400, detail=UNSUPPORTED_DIALECT_MESSAGE)
 
     try:
         from qwed_new.core.sql_verifier import SQLVerifier
         verifier = SQLVerifier()
-
-        dialect = request.get("dialect", "sqlite")
 
         result = verifier.verify_sql(query, schema_ddl, dialect=dialect)
 
@@ -1176,10 +1207,12 @@ async def verify_sql(
             domain="SQL",
             admission=admission.value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         response = _merge_response(dr)
         response["admission"] = admission.value
+        if dialect_omitted:
+            response["warnings"] = [dict(OMITTED_DIALECT_WARNING)]
         return response
 
     except HTTPException:
@@ -1200,7 +1233,7 @@ async def verify_sql(
             domain="SQL",
             admission=admission_decision(dr).value,  # #307: as returned
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         response = _merge_response(dr)
         response["admission"] = admission_decision(dr).value
         return response
@@ -1257,7 +1290,7 @@ async def verify_image(
             is_verified=claim_verified(dr),
             domain="IMAGE"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
 
         return _merge_response(dr)
 
@@ -1278,7 +1311,7 @@ async def verify_image(
             is_verified=False,
             domain="IMAGE"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr)
 
 class RAGVerifyRequest(BaseModel):
@@ -1355,7 +1388,7 @@ async def verify_rag(
                 is_verified=False,
                 domain="RAG"
             )
-            _safe_commit_log(log)
+            await _commit_log(log)
             return _merge_response(dr)
         
         # The labels and the threshold come from the request: advisory only (#320).
@@ -1375,7 +1408,7 @@ async def verify_rag(
             is_verified=claim_verified(dr),
             domain="RAG"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         
         return _merge_response(dr)
         
@@ -1397,7 +1430,7 @@ async def verify_rag(
             is_verified=False,
             domain="RAG"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr)
 
 class ProcessVerifyRequest(BaseModel):
@@ -1458,7 +1491,7 @@ async def verify_process(
             is_verified=claim_verified(dr),
             domain="PROCESS"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         
         return _merge_response(dr)
         
@@ -1479,7 +1512,7 @@ async def verify_process(
             is_verified=False,
             domain="PROCESS"
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr)
 
 
@@ -1614,7 +1647,8 @@ async def get_tenant_metrics(
     return metrics
 
 @app.get("/logs")
-async def get_tenant_logs(
+@gives_connection_back
+def get_tenant_logs(
     limit: int = 10,
     tenant: TenantContext = Depends(get_current_tenant),
     session: Session = Depends(get_session)
@@ -1653,6 +1687,7 @@ from qwed_new.core.agent_registry import agent_registry, registration_error
 from qwed_new.core.agent_models import Agent
 from qwed_new.core.tool_approval import tool_approval
 from qwed_new.api.admin_auth import AdminContext, require_admin_role
+from qwed_new.api.agent_checks import admit_agent_request
 import json
 
 # Registering an agent needs an owner or an admin, as the other agent routes
@@ -1683,70 +1718,6 @@ class AgentVerifyRequest(BaseModel):
 class ToolCallRequest(BaseModel):
     tool_params: dict
 
-def _require_authenticated_agent(session: Session, agent_id: int, x_agent_token: str) -> Agent:
-    agent = agent_registry.authenticate_agent(session, x_agent_token)
-    if not agent or agent.id != agent_id:
-        raise HTTPException(status_code=401, detail="Invalid agent token")
-    return agent
-
-def _enforce_agent_budget(session: Session, agent_id: int, agent: Agent, query: str) -> None:
-    budget_ok, budget_reason = agent_registry.check_budget(session, agent_id)
-    if budget_ok:
-        return
-
-    agent_registry.log_activity(
-        session, agent_id, agent.organization_id,
-        "verification_request", "Budget exceeded", "blocked",
-        input_data=query
-    )
-    raise HTTPException(status_code=403, detail=budget_reason)
-
-def _run_exfiltration_check(session: Session, agent_id: int, agent: Agent, query: str) -> None:
-    from qwed_sdk.guards.exfiltration_guard import ExfiltrationGuard
-
-    guard = ExfiltrationGuard()
-    res = guard.scan_payload(query)
-    if res.get("verified"):
-        return
-
-    agent_registry.log_activity(
-        session, agent_id, agent.organization_id,
-        "verification_request", "Exfiltration blocked", "blocked",
-        input_data=None
-    )
-    raise HTTPException(status_code=403, detail="Potential exfiltration detected: " + res.get("message", ""))
-
-def _run_mcp_poison_check(session: Session, agent_id: int, agent: Agent, tool_schema: Optional[dict]) -> None:
-    if not tool_schema:
-        raise HTTPException(
-            status_code=400,
-            detail="'tool_schema' is required when mcp_poison check is enabled"
-        )
-
-    from qwed_sdk.guards.mcp_poison_guard import MCPPoisonGuard
-
-    guard = MCPPoisonGuard()
-    res = guard.verify_tool_definition(tool_schema)
-    if res.get("verified"):
-        return
-
-    agent_registry.log_activity(
-        session, agent_id, agent.organization_id,
-        "verification_request", "MCP Poisoning blocked", "blocked",
-        input_data=None
-    )
-    raise HTTPException(status_code=403, detail="Potential MCP Model Context Poisoning detected")
-
-def _run_agent_security_checks(
-    session: Session,
-    agent_id: int,
-    agent: Agent,
-    request: AgentVerifyRequest,
-) -> None:
-    _run_exfiltration_check(session, agent_id, agent, request.query)
-    if request.tool_schema:
-        _run_mcp_poison_check(session, agent_id, agent, request.tool_schema)
-
 async def _process_agent_verification(agent: Agent, request: AgentVerifyRequest) -> dict:
     try:
         return await control_plane.process_natural_language(
@@ -1767,7 +1738,8 @@ async def _process_agent_verification(agent: Agent, request: AgentVerifyRequest)
         500: {"description": "Agent registration failed due to an internal error"},
     },
 )
-async def register_agent(
+@gives_connection_back
+def register_agent(
     request: AgentRegistrationRequest,
     admin: AdminContext = _AGENT_REGISTRAR,
     session: Session = Depends(get_session)
@@ -1827,9 +1799,7 @@ async def agent_verify(
     import time
     start_time = time.time()
 
-    agent = _require_authenticated_agent(session, agent_id, x_agent_token)
-    _enforce_agent_budget(session, agent_id, agent, request.query)
-    _run_agent_security_checks(session, agent_id, agent, request)
+    agent = await run_in_threadpool(admit_agent_request, session, agent_id, x_agent_token, request)
     result = await _process_agent_verification(agent, request)
 
     # The same row /verify/natural_language writes, plus the agent id.
@@ -1846,7 +1816,7 @@ async def agent_verify(
         organization_id=agent.organization_id,
     )
     admission = natural_language_admission(dr)
-    await asyncio.to_thread(_safe_commit_log, VerificationLog(
+    await _commit_log(VerificationLog(
         organization_id=agent.organization_id,
         user_id=None,
         query=request.query,
@@ -1865,7 +1835,8 @@ async def agent_verify(
 
     # 4. Log activity
     latency = (time.time() - start_time) * 1000
-    agent_registry.log_activity(
+    await run_in_threadpool(
+        agent_registry.log_activity,
         session, agent_id, agent.organization_id,
         "verification_request",
         f"Query: {request.query}",
@@ -1879,7 +1850,8 @@ async def agent_verify(
     return response
 
 @app.post("/agents/{agent_id}/tools/{tool_name}")
-async def agent_tool_call(
+@gives_connection_back
+def agent_tool_call(
     agent_id: int,
     tool_name: str,
     request: ToolCallRequest,
@@ -2071,7 +2043,7 @@ async def verify_with_consensus(
             domain="CONSENSUS",
             raw_llm_output=raw_llm_output,
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr) | {"meets_requirement": False}
 
     # All engines blocked, or stopped for a named cause (#519: a refused
@@ -2088,7 +2060,7 @@ async def verify_with_consensus(
             domain="CONSENSUS",
             raw_llm_output=raw_llm_output,
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr) | {"meets_requirement": False}
 
     # A result only one engine verified (an answer, or Z3's claim with no
@@ -2108,7 +2080,7 @@ async def verify_with_consensus(
             domain="CONSENSUS",
             raw_llm_output=raw_llm_output,
         )
-        _safe_commit_log(log)
+        await _commit_log(log)
         return _merge_response(dr) | {"meets_requirement": False}
 
     # Convert consensus result via its own to_diagnostic_result() method,
@@ -2126,7 +2098,7 @@ async def verify_with_consensus(
         domain="CONSENSUS",
         raw_llm_output=raw_llm_output,
     )
-    _safe_commit_log(log)
+    await _commit_log(log)
 
     # Format response
     response = {
@@ -2188,7 +2160,8 @@ _FOREIGN_ORG_RESPONSE = {403: {"description": _FOREIGN_ORG_DETAIL}}
 
 @app.get("/admin/compliance/verify/{log_id}", tags=["Compliance"],
          responses={404: {"description": "Audit log entry not found"}})
-async def verify_audit_log_entry(
+@gives_connection_back
+def verify_audit_log_entry(
     log_id: int,
     ctx: AdminContext = _REQUIRE_ADMIN_OR_SESSION,
     session: Session = Depends(get_session)
@@ -2228,7 +2201,7 @@ async def generate_soc2_report(
     return await asyncio.to_thread(compliance_exporter.generate_soc2_report, org_id)
 
 @app.get("/admin/security/threats/{org_id}", tags=["Security"], responses=_FOREIGN_ORG_RESPONSE)
-async def get_threat_summary(
+def get_threat_summary(
     org_id: int,
     ctx: AdminContext = _REQUIRE_ADMIN_OR_SESSION,
 ):
@@ -2240,7 +2213,8 @@ async def get_threat_summary(
 @app.post("/admin/keys/rotate", tags=["Security"],
           responses={403: {"description": "Not permitted to rotate this key"},
                      404: {"description": "Key not found"}})
-async def rotate_api_key(
+@gives_connection_back
+def rotate_api_key(
     key_id: int,
     ctx: AdminContext = _REQUIRE_MEMBER_OR_SESSION,
     session: Session = Depends(get_session)
@@ -2269,6 +2243,8 @@ async def rotate_api_key(
         if target_owner and _ROLE_RANK.get(target_owner.role, 0) > _ROLE_RANK.get(ctx.role, 0):
             raise HTTPException(status_code=403, detail="Cannot rotate a key owned by a higher-privileged user")
 
+    # rotate_key takes a connection of its own.
+    release_connection(session)
     new_key, raw_key = key_manager.rotate_key(key_id)
     if not new_key:
         raise HTTPException(status_code=404, detail="Key not found")
@@ -2288,9 +2264,11 @@ async def rotate_api_key(
     responses={
         403: {"description": "API key not live, or role below member"},
         404: {"description": "No such agent in the caller's organisation"},
+        409: {"description": "Another request re-issued the token at the same time"},
     },
 )
-async def reissue_agent_token(
+@gives_connection_back
+def reissue_agent_token(
     agent_id: int,
     ctx: AdminContext = _REQUIRE_ADMIN_OR_MEMBER,
     session: Session = Depends(get_session),
@@ -2307,6 +2285,10 @@ async def reissue_agent_token(
         # 404, not 403: do not confirm that an agent id in another org exists.
         raise HTTPException(status_code=404, detail="Agent not found")
     agent_token = agent_registry.reissue_agent_token(session, agent)
+    if agent_token is None:
+        # Another request replaced it first: the token this one made would
+        # not work, and theirs is not this caller's to see.
+        raise HTTPException(status_code=409, detail="The token was re-issued by another request. Try again if you need a new one.")
     return {
         "agent_id": agent.id,
         "agent_token": agent_token,  # Show once
@@ -2378,6 +2360,10 @@ async def batch_verify(
             detail="At least one item required"
         )
     
+    refusal = batch_items_refusal(request.items)
+    if refusal:
+        raise HTTPException(status_code=400, detail=refusal)
+
     # Create and process job
     try:
         job = batch_service.create_job(

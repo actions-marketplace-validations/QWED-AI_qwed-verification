@@ -57,6 +57,11 @@ def test_a_fail_closed_result_carrying_is_valid_is_not_verified(make):
     ],
 )
 def test_is_verified_follows_the_servers_admission(data, admitted):
+    # With the proof_ref every VERIFIED answer carries: without one nothing
+    # is admitted, whatever else it says (GHSA-crm4-94g6-xcxx, tested in
+    # test_ghsa_crm4_is_admitted_proof_ref.py).
+    data = {"proof_ref": "sha256:" + "ab" * 32, **data}
+
     assert is_admitted(data) is admitted
     assert VerificationResult.from_dict(data).is_verified is admitted
 
@@ -81,7 +86,7 @@ def test_a_verified_admitted_answer_is_still_verified():
     ],
 )
 def test_a_consensus_answer_is_advisory_whatever_the_server_says(monkeypatch, data, status):
-    client = client_module.QWEDClient(api_key="k", base_url="http://qwed.test")
+    client = client_module.QWEDClient(api_key="k", base_url="http://qwed.test", allow_insecure_http=True)
     monkeypatch.setattr(client, "_request", lambda *args, **kwargs: dict(data))
 
     result = client.verify_consensus("2+2=4")
@@ -153,3 +158,22 @@ def test_an_unknown_status_is_reported_as_unverifiable(monkeypatch):
 
     assert exit_code == 0  # fail_on_findings is off
     assert (outputs["verdict"], outputs["admission"]) == ("UNVERIFIABLE", "DENY")
+
+
+@pytest.mark.parametrize("value", ["true", "True", " true\n", "yes", "1", ""])
+def test_the_verify_path_fails_closed_on_an_unset_or_true_flag(monkeypatch, value):
+    body = {"status": "BLOCKED", "admission": "BLOCKED"}
+
+    exit_code, outputs = _run_verify(monkeypatch, body, fail_on_findings=value)
+
+    assert exit_code == 1
+    assert outputs["verified"] == "false"
+
+
+@pytest.mark.parametrize("value", ["false", "False", " false "])
+def test_the_verify_path_honours_an_explicit_false_flag(monkeypatch, value):
+    body = {"status": "BLOCKED", "admission": "BLOCKED"}
+
+    exit_code, _ = _run_verify(monkeypatch, body, fail_on_findings=value)
+
+    assert exit_code == 0

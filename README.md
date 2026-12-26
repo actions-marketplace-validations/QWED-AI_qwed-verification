@@ -62,7 +62,7 @@ print(sorted({issue["type"] for issue in result.developer_fields["issues"]}))
 ## Common uses
 
 - **Checking LLM-generated SQL (text-to-SQL) before it runs.** `SQLVerifier` parses the query with SQLGlot and checks it for destructive statements, injection patterns and blocked column names (`password`, `api_key` and others by default). Pass the schema as `schema_ddl`: without it, tables and columns are not checked against a schema and `SELECT *` is not expanded, so `SELECT password FROM users` is blocked but `SELECT * FROM users` is admitted even when `users` has a `password` column. Through the API, which requires a schema and blocks a `VERIFIED` result it cannot sign, run the query only when the response's `admission` is `ADMIT`; in process, `admission_decision(result)` applies the same rule without those server checks. `SQLGuard` (`qwed_new.guards.sql_guard`) is a lighter pre-filter for one statement, read-only unless `allow_mutation=True`: it can refuse a query, and its pass is not an admission. See the [SQL guide](https://qwedai.tech/guides/ai-sql).
-- **Checking LLM-generated Python before it runs.** The Code engine admits Python only when the standard-library modules and module names, builtins and special attributes it uses are all on QWED's lists, which hold computation and leave out the network, the file system and the OS. Other Python is not admitted. A caller whose own runtime confines further modules, as QWED's code sandbox does, can name them in `trusted_modules`: those modules are then not checked against the lists, and the other checks still apply (the `/verify/code` route names none). For JavaScript, TypeScript, Java and Go it reports known dangerous calls and patterns and never admits: code with no finding is `UNVERIFIABLE`. See the [code guide](https://qwedai.tech/guides/ai-code).
+- **Checking LLM-generated Python before it runs.** The Code engine admits Python only when the standard-library modules and module names, builtins and special attributes it uses are all on QWED's lists, which hold computation and leave out the network, the file system and the OS. Other Python is not admitted. A caller whose own runtime confines further modules, as QWED's code sandbox does, can name them in `trusted_modules`: those modules are then not checked against the lists, and the other checks still apply (the `/verify/code` route names none). A verdict reached with `trusted_modules` or `bound_names` names them in its evidence, so its `proof_ref` is not the one the default rules give. For JavaScript, TypeScript, Java and Go it reports known dangerous calls and patterns and never admits: code with no finding is `UNVERIFIABLE`. See the [code guide](https://qwedai.tech/guides/ai-code).
 - **Checking an AI agent's tool calls and MCP tool definitions.** `SystemGuard` checks a shell command or a file path before an agent uses it. `MCPPoisonGuard` scans the strings of an MCP tool definition for known injection patterns and for URLs outside `allowed_domains` (a short default list when you pass none); it skips the parameters when `scan_parameters=False`, and the value of a `$schema` key when it is one of the meta-schema addresses JSON Schema publishes, such as `https://json-schema.org/draft/2020-12/schema`. Both are policy guards that apply fixed rules: a pass (`"verified": True`) means no rule or known pattern matched in what was checked, not that the command or tool is safe. See the [agent tool calls guide](https://qwedai.tech/guides/agent-tool-calls).
 
 ### QWED and LLM guardrails
@@ -84,14 +84,16 @@ This installs the core engines (Math, Logic with Z3, SQL with SQLGlot, Code, Sch
 | `qwed[server]` | The FastAPI server and its dependencies |
 | `qwed[symbolic]` | CrossHair for the Symbolic engine |
 | `qwed[pii]` | PII masking with Microsoft Presidio |
-| `qwed[langchain]`, `qwed[crewai]`, `qwed[llamaindex]` | Framework integrations (experimental, not covered by CI) |
+| `qwed[langchain]` | LangChain integration (`qwed_sdk.langchain`), tested in CI against langchain-core 0.3.0, langchain 1.0.0 and the newest release |
+| `qwed[crewai]` | CrewAI integration (`qwed_sdk.crewai`, `qwed_sdk.integrations.crewai`), tested in CI against crewai 1.0.0 and the newest release |
+| `qwed[llamaindex]` | LlamaIndex integration (experimental, not covered by CI) |
 
 Other languages and runtimes:
 
 | | Install | Notes |
 |---|---|---|
-| TypeScript | `npm install @qwed-ai/sdk` | Published on each release; pin a version, e.g. `npm install @qwed-ai/sdk@16.0.0` |
-| Go | `go get github.com/QWED-AI/qwed-verification/sdk-go/v16` | Released under `sdk-go/vX.Y.Z` tags; pin a version, e.g. `@v16.0.0`. From 16.0.0 the module path ends in `/v16` |
+| TypeScript | `npm install @qwed-ai/sdk` | Published on each release; pin a version, e.g. `npm install @qwed-ai/sdk@19.0.0` |
+| Go | `go get github.com/QWED-AI/qwed-verification/sdk-go/v19` | Released under `sdk-go/vX.Y.Z` tags; pin a version, e.g. `@v19.0.0`. From 19.0.0 the module path ends in `/v19` |
 | Rust | `cargo add qwed` | |
 | Docker | `docker pull qwedai/qwed-verification` | The API server on port 8000, from 8.0.0 (earlier tags ran the GitHub Action). It needs `QWED_CORS_ORIGINS`, `QWED_JWT_SECRET_KEY`, `QWED_API_KEY_LOOKUP_SECRET` and `QWED_AUDIT_SECRET_KEY`; set `QWED_SIGNING_KEY` (an EC P-256 key) too, or attestations stop verifying after a restart or on another replica. With Postgres, Redis and monitoring: `docker compose -f deploy/docker-compose.yml up -d` after filling in `deploy/.env` from `deploy/.env.example`. See [self-hosting](https://docs.qwedai.tech/advanced/self-hosting) |
 
@@ -219,7 +221,7 @@ The Stats engine executes statistical code in a sandbox and returns `UNVERIFIABL
 ## GitHub Action
 
 ```yaml
-- uses: QWED-AI/qwed-verification@v16.0.0
+- uses: QWED-AI/qwed-verification@v19.0.0
   with:
     action: scan-secrets        # or scan-code, verify-shell
     paths: "**/*.py,**/*.env"
@@ -228,9 +230,27 @@ The Stats engine executes statistical code in a sandbox and returns `UNVERIFIABL
 
 A passing scan means no known dangerous pattern was found, not that the code is safe. `scan-code` also reports attribute access by a computed name (`getattr(obj, name)`) as a warning: it cannot be checked, and it does not fail the scan.
 
+A scan that completes is `VERIFIED` whether or not it found something: with a finding its `admission` is `DENY` and its `proof_ref` commits to what was found and where. A scan that could not complete is `UNVERIFIABLE`. Gate on `admission == 'ADMIT'` or `verified == 'true'`, never on `verdict`, and always compare: every output is text, so `DENY` and `false` count as true in a bare `if:` ([ADR-003](docs/adr/ADR-003-truth-vs-admission.md)).
+
 With `output_format: sarif` the action writes `qwed-results.sarif`; add [`github/codeql-action/upload-sarif`](https://github.com/github/codeql-action) to show the findings in the Security tab. The `verify` action calls a QWED API and needs `api_key` and a reachable server.
 
-[QWED Security](https://github.com/marketplace/qwed-security) is a separate GitHub App built on QWED that checks pull requests.
+Every action that reaches a result sets the `verdict`, `admission` and `proof_ref` outputs, even when the result then fails the step; one that stops on a missing input or an error does not set them. `action.yml` lists every output. `admission` is whether the action admits the result; `fail_on_findings` decides whether a result that is not admitted fails the step (`verify-process` always reports `DENY` and fails the step only on a missing IRAC step or milestone). With `output_format: json` or `verification-context` the action also writes a `verification_context` output. That document is unsigned v1.0: the action has no issuer key, so a consumer following the [QWED Security integration contract](docs/integration/qwed-security.md) treats it as `DENY`, whatever its admission. Do not pass it on as an admitted result. A signed Action result would be a separate feature.
+
+### Action or QWED Security?
+
+[QWED Security](https://github.com/marketplace/qwed-security) is a separate GitHub App built on QWED that checks pull requests. Use it to gate a pull request on what that pull request adds. Use the Action's scan modes to check files you choose, whether or not they changed: on a push, on a schedule or before a release. You can run both. With either, only `admission` `ADMIT` is a pass.
+
+| | The Action's scan modes | QWED Security |
+|---|---|---|
+| Where it runs | A step in your workflow, on your Linux runner | A GitHub App you install; it scans pull requests without a workflow |
+| What it reads | The files in the checked-out workspace that match `paths` and are of a kind the mode scans (see Languages); others are left out. It does not look at the diff | The files the pull request changes |
+| What it refuses | Any finding in those files, old or new | What the pull request adds; findings that were there before are advisory |
+| Languages | `scan-code`: Python (`.py`). `verify-shell`: shell scripts (`.sh`). `scan-secrets`: any text file you name, and by default `.env`, JSON, YAML, TOML and INI | JavaScript, TypeScript, Python, Go, Rust and Dockerfile |
+| Repository policy | None: suppressions in a `.qwed.yml` have no effect | `.qwed.yml`, which can suppress a reviewed warning |
+| Signed result | No: the document is unsigned, so it does not show who issued it | Yes, for `VERIFIED` results: an RS256 signature that anyone can check against its public key |
+| Cost and account | Free; the scan modes need no API key or QWED account | Free for public and private repositories; you install it from the Marketplace |
+
+The QWED Security column is from its [Marketplace listing](https://github.com/marketplace/qwed-security), which is the place to check for changes.
 
 ## Dashboard
 

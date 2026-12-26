@@ -35,6 +35,7 @@ except ImportError:
     sys.exit(1)
 
 from qwed_new.core.security import redact_pii
+from qwed_sdk.attestation import direct_if_local
 from qwed_sdk.cli_model import (
     OLLAMA_DEFAULT_BASE_URL,
     PROVIDER_KEY_ENV as _PROVIDER_KEY_ENV,
@@ -370,7 +371,7 @@ def _check_server_health(server_url: str, timeout: float = 2.0) -> bool:
     import httpx
 
     try:
-        response = httpx.get(f"{server_url.rstrip('/')}/health", timeout=timeout)
+        response = httpx.get(f"{server_url.rstrip('/')}/health", timeout=timeout, **direct_if_local(server_url))
     except (httpx.HTTPError, ValueError):
         return False
     return response.status_code == 200
@@ -528,7 +529,7 @@ def _bootstrap_api_key(
         "organization_name": organization_name,
     }
 
-    with httpx.Client(timeout=10.0) as client:
+    with httpx.Client(timeout=10.0, **direct_if_local(base)) as client:
         signup_resp = client.post(f"{base}/auth/signup", json=signup_payload)
         if signup_resp.status_code >= 400:
             detail = _safe_json_detail(signup_resp.text)
@@ -1199,6 +1200,7 @@ def _verify_server_identity(
             f"{server_url.rstrip('/')}/health/identity",
             params={"nonce": nonce},
             timeout=5.0,
+            **direct_if_local(server_url),
         )
     except (httpx.HTTPError, ValueError) as exc:
         raise RuntimeError(
@@ -2521,7 +2523,7 @@ def _context_attestation_refusal(
             with open(jwks_file, encoding="utf-8") as handle:
                 jwks = json.load(handle)
         else:
-            response = httpx.get(f"{server.rstrip('/')}{JWKS_PATH}", timeout=10.0)
+            response = httpx.get(f"{server.rstrip('/')}{JWKS_PATH}", timeout=10.0, **direct_if_local(server))
             response.raise_for_status()
             jwks = response.json()
     # InvalidURL (a malformed --server) is neither an HTTPError nor a
@@ -2546,11 +2548,14 @@ def _check_key_options(jwks_file: Optional[str], server: Optional[str]) -> None:
 
 def _load_context_document(path: str, failure: Dict[str, Any]) -> Any:
     try:
+        from qwed_new.core.json_text import unique_keys
+
         with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
+            return json.load(handle, object_pairs_hook=unique_keys)
     # RecursionError: a document nested too deeply for the JSON parser is
-    # an unreadable file too, not a traceback (#523 review).
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    # an unreadable file too, not a traceback (#523 review). ValueError: not
+    # JSON, not UTF-8, or a key named twice.
+    except (OSError, ValueError, RecursionError):
         click.echo(json.dumps({**failure, "error": "invalid_document_file"}, indent=2))
         raise SystemExit(1) from None
 
@@ -2628,9 +2633,11 @@ def context_from_diagnostic(
     )
 
     try:
+        from qwed_new.core.json_text import unique_keys
+
         with open(diagnostic_file, encoding="utf-8") as handle:
-            diagnostic = json.load(handle)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            diagnostic = json.load(handle, object_pairs_hook=unique_keys)
+    except (OSError, ValueError):
         click.echo(json.dumps({"valid": False, "error": "invalid_diagnostic_file"}, indent=2))
         raise SystemExit(1) from None
     if not isinstance(diagnostic, dict):

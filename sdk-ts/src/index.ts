@@ -24,6 +24,7 @@ export {
     QWEDError,
     QWEDAuthError,
     QWEDRateLimitError,
+    InsecureTransportError,
     isAdmitted,
     isVerified,
     parseVerificationResponse,
@@ -40,6 +41,7 @@ export {
     verifyAttestation,
     checkAdmission,
     keyFetchRefusal,
+    transportIsProtected,
     checkAudience,
     checkVerifierVersion,
     statementHash,
@@ -58,4 +60,13 @@ export {
     PROOF_ENCODING,
 } from './canonical';
 export type { CanonicalJsonRefusal } from './canonical';
+
+// Resolve a Verification Context document (#781)
+export {
+    computeDocumentProofRef,
+    computeDocumentHash,
+    resolveDocumentProofRef,
+    DocumentError,
+} from './document';
+export type { DocumentRefusal } from './document';
 

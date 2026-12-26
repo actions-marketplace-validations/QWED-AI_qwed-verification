@@ -1,7 +1,7 @@
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ErrorLevel
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 from qwed_new.core.sql_verifier import (
     DANGEROUS_SQL_FUNCTIONS,
@@ -14,7 +14,9 @@ from qwed_new.core.sql_verifier import (
     sql_function_names,
     substituted_variables,
 )
+from qwed_new.core.sql_dialects import UNSUPPORTED_DIALECT_MESSAGE, dialect_or_none, resolve_dialect
 from qwed_new.core.sql_extension_operators import extension_operators
+from qwed_new.core.sql_statement_bodies import nested_statements
 from qwed_new.core.sql_work_bounds import MAX_QUERY_CHARS, query_too_long
 from qwed_new.core.sql_write_mode import statement_root, write_mode_refusal
 
@@ -54,17 +56,68 @@ class SQLGuard:
         # A longer query is refused unread (sql_work_bounds).
         self.max_query_chars = max_query_chars
 
-    def verify_query(self, sql_query: str, dialect: str = "postgres") -> Dict[str, Any]:
-        """
-        Validates SQL syntax and ensures it adheres to mutation policies.
-        Source: QWED-MCP Tools Reference
-        """
+    def _refused_unread(self, sql_query: str, dialect: Any) -> Optional[Dict[str, Any]]:
+        """The refusal of a query that is not read at all, or None."""
         if query_too_long(sql_query, self.max_query_chars):
             return {
                 "verified": False,
                 "risk": "QUERY_TOO_LARGE",
                 "message": f"The query has more than {self.max_query_chars:,} characters; it is not read.",
             }
+        # The dialect is part of what is checked (#556): one that is not a
+        # known dialect's name is refused, never read as another.
+        if dialect_or_none(dialect) is None:
+            return {"verified": False, "risk": "UNSUPPORTED_DIALECT", "message": UNSUPPORTED_DIALECT_MESSAGE}
+        return None
+
+    def _refused_statement(self, parsed: exp.Expression, dialect: str) -> Optional[Dict[str, Any]]:
+        """The refusal of a statement, at the top or inside, that is not
+        allowed whatever it names, or None."""
+        node_types = {type(node[0] if isinstance(node, tuple) else node) for node in parsed.walk()}
+
+        # A subclass of a listed type is that statement too. With mutations
+        # allowed, the statement must still be a query or a data change: an
+        # unlisted statement (INSTALL, KILL, a bare CHECKPOINT) is refused
+        # (GHSA-4527-8wjv-h94g).
+        admin = tuple(SQLVerifier.ADMIN_COMMANDS)
+        if any(issubclass(node_type, admin) for node_type in node_types) or (
+            self.allow_mutation and write_mode_refusal(parsed)
+        ):
+            return {
+                "verified": False,
+                "risk": "ADMIN_COMMAND_BLOCKED",
+                "message": "Administrative statements (COPY, ATTACH, PRAGMA, GRANT, ...) are not allowed.",
+            }
+
+        nested = nested_statements(parsed, dialect, self.allow_mutation)
+        if not self.allow_mutation:
+            mutation_types = SQLVerifier.DESTRUCTIVE_COMMANDS | {exp.Into}
+            # Brackets around the whole change nothing: (CHECKPOINT) is no query.
+            if node_types & mutation_types or type(statement_root(parsed)) not in SQLVerifier.READ_ONLY_ROOT_TYPES:
+                return {
+                    "verified": False,
+                    "risk": "DATA_MUTATION_BLOCKED",
+                    "message": "Agent attempted to modify data. Only READ operations allowed."
+                }
+
+        # After the check above, so a DELETE in a CTE keeps its own reason.
+        if nested:
+            return {
+                "verified": False,
+                "risk": "ADMIN_COMMAND_BLOCKED",
+                "message": f"Only a query may stand in a CTE or subquery, not: {', '.join(nested)}.",
+            }
+        return None
+
+    def verify_query(self, sql_query: str, dialect: str = "postgres") -> Dict[str, Any]:
+        """
+        Validates SQL syntax and ensures it adheres to mutation policies.
+        Source: QWED-MCP Tools Reference
+        """
+        unread = self._refused_unread(sql_query, dialect)
+        if unread is not None:
+            return unread
+        dialect = resolve_dialect(dialect)
         try:
             # A query sqlglot and the database may split into tokens
             # differently is not read at all: MySQL reads "--1" as code, so
@@ -96,31 +149,9 @@ class SQLGuard:
             }
         parsed = statements[0]
 
-        node_types = {type(node[0] if isinstance(node, tuple) else node) for node in parsed.walk()}
-
-        # A subclass of a listed type is that statement too. With mutations
-        # allowed, the statement must still be a query or a data change: an
-        # unlisted statement (INSTALL, KILL, a bare CHECKPOINT) is refused
-        # (GHSA-4527-8wjv-h94g).
-        admin = tuple(SQLVerifier.ADMIN_COMMANDS)
-        if any(issubclass(node_type, admin) for node_type in node_types) or (
-            self.allow_mutation and write_mode_refusal(parsed)
-        ):
-            return {
-                "verified": False,
-                "risk": "ADMIN_COMMAND_BLOCKED",
-                "message": "Administrative statements (COPY, ATTACH, PRAGMA, GRANT, ...) are not allowed.",
-            }
-
-        if not self.allow_mutation:
-            mutation_types = SQLVerifier.DESTRUCTIVE_COMMANDS | {exp.Into}
-            # Brackets around the whole change nothing: (CHECKPOINT) is no query.
-            if node_types & mutation_types or type(statement_root(parsed)) not in SQLVerifier.READ_ONLY_ROOT_TYPES:
-                return {
-                    "verified": False,
-                    "risk": "DATA_MUTATION_BLOCKED",
-                    "message": "Agent attempted to modify data. Only READ operations allowed."
-                }
+        refused = self._refused_statement(parsed, dialect)
+        if refused is not None:
+            return refused
 
         blocked = sorted(sql_function_names(parsed) & DANGEROUS_SQL_FUNCTIONS)
         if blocked:
@@ -153,9 +184,14 @@ class SQLGuard:
                 "message": f"Not known to stay inside the database: {'; '.join(unknown)}.",
             }
 
+        # allow_mutation lets a write pass, so say which one it was (#721).
+        changes = parsed.find(*SQLVerifier.DESTRUCTIVE_COMMANDS, exp.Into) is not None
         return {
             "verified": True,
             "dialect": dialect,
             "normalized_query": _written_back(parsed, expanded, dialect),
-            "message": "One read-only statement with no blocked function. A pre-filter; the server's SQLVerifier decides admission.",
+            "message": (
+                f"One {'data change' if changes else 'read-only statement'} with no blocked function. "
+                "A pre-filter; the server's SQLVerifier decides admission."
+            ),
         }
